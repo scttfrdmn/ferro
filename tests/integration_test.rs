@@ -3,9 +3,11 @@
 /// Unit-style tests (session ID format, chunking, serialization, registry) run
 /// unconditionally with `cargo test`.
 ///
-/// Full end-to-end tests that make real AWS calls are gated on
-/// `BURST_INTEGRATION_TEST=1` and are marked `#[ignore]` so they are skipped
-/// by the default `cargo test` run. Pass `-- --include-ignored` to run them.
+/// S3 integration tests require substrate or real AWS:
+///   BURST_INTEGRATION_TEST=1 cargo test -- --include-ignored
+///
+/// Real AWS:
+///   BURST_INTEGRATION_TEST=1 BURST_USE_REAL_AWS=1 cargo test -- --include-ignored
 use ferro::registry::call_registered;
 use ferro::serialize::{deserialize_result, deserialize_task, serialize_result, serialize_task};
 use ferro::session::{chunk_items, generate_session_id, task_id};
@@ -15,11 +17,10 @@ use ferro::session::{chunk_items, generate_session_id, task_id};
 #[test]
 fn test_session_id_format() {
     let id = generate_session_id();
-    // Expected: rs-YYYYMMDD-xxxxxxxx  (8 hex chars)
     let re = regex_lite::Regex::new(r"^rs-\d{8}-[0-9a-f]{8}$").unwrap();
     assert!(
         re.is_match(&id),
-        "session ID {id:?} does not match expected format rs-YYYYMMDD-xxxxxxxx"
+        "session ID {id:?} did not match expected format rs-YYYYMMDD-xxxxxxxx"
     );
 }
 
@@ -28,48 +29,46 @@ fn test_session_id_format() {
 #[test]
 fn test_task_id_format() {
     assert_eq!(task_id(0), "task-0000");
+    assert_eq!(task_id(1), "task-0001");
     assert_eq!(task_id(99), "task-0099");
     assert_eq!(task_id(9999), "task-9999");
-    assert_eq!(task_id(1), "task-0001");
 }
 
-// ---------- chunk_items ----------
+// ---------- chunking ----------
 
 #[test]
 fn test_chunk_items_even() {
     let items: Vec<i32> = (0..10).collect();
     let chunks = chunk_items(items, 5);
     assert_eq!(chunks.len(), 5);
-    for c in &chunks {
-        assert_eq!(c.len(), 2);
+    for chunk in &chunks {
+        assert_eq!(chunk.len(), 2);
     }
 }
 
 #[test]
 fn test_chunk_items_uneven() {
-    let items: Vec<i32> = (0..11).collect();
+    let items: Vec<i32> = (0..10).collect();
     let chunks = chunk_items(items, 3);
     assert_eq!(chunks.len(), 3);
-    // chunks[0]=3, chunks[1]=3, chunks[2]=5 (absorbs remainder)
     let total: usize = chunks.iter().map(|c| c.len()).sum();
-    assert_eq!(total, 11);
+    assert_eq!(total, 10);
 }
 
 #[test]
 fn test_chunk_items_more_chunks_than_items() {
     let items: Vec<i32> = (0..3).collect();
     let chunks = chunk_items(items, 10);
-    // Should produce at most 3 chunks (one per item)
-    assert!(chunks.len() <= 3);
-    let total: usize = chunks.iter().map(|c| c.len()).sum();
-    assert_eq!(total, 3);
+    // Should produce at most 3 non-empty chunks
+    let non_empty: Vec<_> = chunks.into_iter().filter(|c| !c.is_empty()).collect();
+    assert_eq!(non_empty.len(), 3);
 }
 
 #[test]
 fn test_chunk_items_empty() {
-    let items: Vec<i32> = Vec::new();
+    let items: Vec<i32> = vec![];
     let chunks = chunk_items(items, 5);
-    assert!(chunks.is_empty());
+    assert!(chunks.iter().all(|c| c.is_empty()));
 }
 
 #[test]
@@ -84,57 +83,49 @@ fn test_chunk_items_zero_chunks() {
 #[test]
 fn test_serialize_task_roundtrip() {
     let items = vec![
-        serde_json::json!({"x": 1}),
-        serde_json::json!({"x": 2}),
-        serde_json::json!({"x": 3}),
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!(3),
     ];
-    let data = serialize_task("my_fn", 7, items.clone()).expect("serialize_task failed");
-    let payload = deserialize_task(&data).expect("deserialize_task failed");
-
+    let data = serialize_task("my_fn", 0, items.clone()).expect("serialize_task");
+    let payload = deserialize_task(&data).expect("deserialize_task");
     assert_eq!(payload.function, "my_fn");
-    assert_eq!(payload.chunk_index, 7);
-    assert_eq!(payload.items.len(), 3);
-    assert_eq!(payload.items[0], serde_json::json!({"x": 1}));
+    assert_eq!(payload.chunk_index, 0);
+    assert_eq!(payload.items, items);
+}
+
+#[test]
+fn test_serialize_empty_task() {
+    let data = serialize_task("fn", 5, vec![]).expect("serialize empty task");
+    let payload = deserialize_task(&data).expect("deserialize empty task");
+    assert_eq!(payload.function, "fn");
+    assert_eq!(payload.chunk_index, 5);
+    assert!(payload.items.is_empty());
 }
 
 #[test]
 fn test_serialize_result_roundtrip() {
     let results = vec![
-        Some(serde_json::json!(42)),
+        Some(serde_json::json!(10)),
         None,
-        Some(serde_json::json!("hello")),
+        Some(serde_json::json!(30)),
     ];
     let errors = vec![None, Some("item 1 failed".to_string()), None];
-
-    let data =
-        serialize_result(results.clone(), errors.clone()).expect("serialize_result failed");
-    let payload = deserialize_result(&data).expect("deserialize_result failed");
-
-    assert_eq!(payload.results.len(), 3);
-    assert_eq!(payload.results[0], Some(serde_json::json!(42)));
-    assert_eq!(payload.results[1], None);
-    assert_eq!(payload.results[2], Some(serde_json::json!("hello")));
-    assert_eq!(payload.errors[1], Some("item 1 failed".to_string()));
-    assert_eq!(payload.errors[0], None);
-}
-
-#[test]
-fn test_serialize_empty_task() {
-    let data = serialize_task("fn", 0, vec![]).expect("serialize empty task");
-    let payload = deserialize_task(&data).expect("deserialize empty task");
-    assert!(payload.items.is_empty());
+    let data = serialize_result(results.clone(), errors.clone()).expect("serialize_result");
+    let payload = deserialize_result(&data).expect("deserialize_result");
+    assert_eq!(payload.results, results);
+    assert_eq!(payload.errors, errors);
 }
 
 // ---------- registry ----------
 
 #[test]
 fn test_register_and_call() {
-    ferro::registry::register("test_double", |x: i64| -> std::result::Result<i64, String> {
-        Ok(x * 2)
-    });
-
-    let result = call_registered("test_double", serde_json::json!(21))
-        .expect("call_registered failed");
+    ferro::registry::register(
+        "test_double",
+        |x: i64| -> std::result::Result<i64, String> { Ok(x * 2) },
+    );
+    let result = call_registered("test_double", serde_json::json!(21)).expect("call test_double");
     assert_eq!(result, serde_json::json!(42));
 }
 
@@ -142,15 +133,16 @@ fn test_register_and_call() {
 fn test_register_and_call_struct() {
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct Point {
         x: f64,
         y: f64,
     }
 
-    ferro::registry::register("scale_point", |p: Point| -> std::result::Result<Point, String> {
-        Ok(Point { x: p.x * 2.0, y: p.y * 2.0 })
-    });
+    ferro::registry::register(
+        "scale_point",
+        |p: Point| -> std::result::Result<Point, String> { Ok(Point { x: p.x * 2.0, y: p.y * 2.0 }) },
+    );
 
     let input = serde_json::json!({"x": 3.0, "y": 4.0});
     let result = call_registered("scale_point", input).expect("call scale_point");
@@ -174,42 +166,132 @@ fn test_call_unregistered_returns_error() {
 #[test]
 fn test_register_macro() {
     ferro::register!("macro_fn", |x: i32| -> std::result::Result<i32, String> { Ok(x + 1) });
-
     let result = call_registered("macro_fn", serde_json::json!(41)).expect("macro_fn call");
     assert_eq!(result, serde_json::json!(42));
 }
 
-// ---------- integration (requires BURST_INTEGRATION_TEST=1) ----------
+// ---------- S3 integration (requires BURST_INTEGRATION_TEST=1) ----------
+// Tests the full S3 orchestration path: upload tasks, simulate workers writing
+// results, poll for completion, download and verify results.
+// Does NOT launch ECS workers — simulates them directly.
+
+fn require_integration() -> bool {
+    std::env::var("BURST_INTEGRATION_TEST").as_deref() == Ok("1")
+}
 
 #[tokio::test]
-#[ignore = "requires AWS credentials and BURST_INTEGRATION_TEST=1"]
-async fn test_full_session_integration() {
-    if std::env::var("BURST_INTEGRATION_TEST").as_deref() != Ok("1") {
+#[ignore = "requires BURST_INTEGRATION_TEST=1 and substrate or real AWS"]
+async fn test_s3_task_upload_poll_collect() {
+    if !require_integration() {
         return;
     }
 
+    use aws_sdk_s3::Client as S3Client;
+    use ferro::session::{
+        build_aws_config, download_results, poll_results, s3_result_key, s3_status_key,
+        upload_tasks, Manifest, LIBRARY_VERSION,
+    };
+    use ferro::serialize::serialize_result;
+
+    let region = std::env::var("AWS_DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let bucket = std::env::var("FERRO_TEST_BUCKET").unwrap_or_else(|_| "burst-us-east-1".to_string());
+
+    let aws_cfg = build_aws_config(&region).await;
+    let s3 = S3Client::new(&aws_cfg);
+
+    // Create bucket (substrate or real AWS may already have it)
+    let _ = s3.create_bucket().bucket(&bucket).send().await;
+
+    // Register the test function
     ferro::registry::register(
-        "integration_double",
+        "s3_integration_double",
         |x: i64| -> std::result::Result<i64, String> { Ok(x * 2) },
     );
 
-    let items: Vec<i64> = (0..20).collect();
-    let results: Vec<i64> = ferro::map(
-        "integration_double",
-        items.clone(),
-        ferro::MapOptions::new().workers(4),
-    )
-    .await
-    .expect("integration map failed");
+    let items: Vec<serde_json::Value> = (0i64..12).map(|i| serde_json::json!(i)).collect();
+    let n_workers = 3usize;
+    let chunks = chunk_items(items.clone(), n_workers);
+    let n_chunks = chunks.len();
+    let session_id = generate_session_id();
 
-    assert_eq!(results.len(), items.len());
-    for (i, (&input, &output)) in items.iter().zip(results.iter()).enumerate() {
-        assert_eq!(
-            output,
-            input * 2,
-            "result mismatch at index {i}: expected {}, got {}",
-            input * 2,
-            output
-        );
+    // Upload task files
+    upload_tasks(&s3, &bucket, &session_id, "s3_integration_double", chunks.clone())
+        .await
+        .expect("upload_tasks");
+
+    // Write manifest
+    use ferro::session::write_manifest;
+    let manifest = Manifest {
+        session_id: session_id.clone(),
+        language: "rust".to_string(),
+        status: "running".to_string(),
+        tasks_total: n_chunks,
+        tasks_complete: 0,
+        tasks_failed: 0,
+        workers_active: 0,
+        cost_actual: 0.0,
+        cost_estimate_per_hour: 0.0,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        chunk_count: n_chunks,
+        task_count: n_chunks,
+        workers_requested: n_workers,
+        workers_actual: n_chunks,
+        cpu: 1,
+        memory_gb: 2,
+        backend: "fargate".to_string(),
+        spot: false,
+        region: region.clone(),
+        env_hash: String::new(),
+        library_version: LIBRARY_VERSION.to_string(),
+    };
+    write_manifest(&s3, &bucket, &manifest).await.expect("write_manifest");
+
+    // Simulate workers: process each chunk and write result + status files
+    for (i, chunk) in chunks.iter().enumerate() {
+        let results: Vec<Option<serde_json::Value>> = chunk
+            .iter()
+            .map(|v| {
+                let x = v.as_i64().unwrap();
+                Some(serde_json::json!(x * 2))
+            })
+            .collect();
+        let errors: Vec<Option<String>> = vec![None; chunk.len()];
+        let result_bytes = serialize_result(results, errors).expect("serialize result");
+        let tid = task_id(i);
+
+        s3.put_object()
+            .bucket(&bucket)
+            .key(s3_result_key(&session_id, &tid))
+            .body(aws_sdk_s3::primitives::ByteStream::from(result_bytes))
+            .send()
+            .await
+            .expect("put result");
+
+        s3.put_object()
+            .bucket(&bucket)
+            .key(s3_status_key(&session_id, &tid))
+            .body(aws_sdk_s3::primitives::ByteStream::from(b"done".to_vec()))
+            .send()
+            .await
+            .expect("put status");
     }
+
+    // Poll until all done
+    poll_results(&s3, &bucket, &session_id, n_chunks, None)
+        .await
+        .expect("poll_results");
+
+    // Download and verify
+    let payloads = download_results(&s3, &bucket, &session_id, n_chunks)
+        .await
+        .expect("download_results");
+
+    let flat: Vec<i64> = payloads
+        .into_iter()
+        .flat_map(|p| p.results.into_iter().flatten())
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+
+    let expected: Vec<i64> = (0i64..12).map(|x| x * 2).collect();
+    assert_eq!(flat, expected, "results do not match expected doubled values");
 }

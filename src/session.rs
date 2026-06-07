@@ -97,16 +97,16 @@ pub struct Manifest {
 
 // ---------- S3 key helpers ----------
 
-pub(crate) fn s3_task_key(session_id: &str, tid: &str) -> String {
+pub fn s3_task_key(session_id: &str, tid: &str) -> String {
     format!("sessions/{session_id}/tasks/{tid}.task")
 }
-pub(crate) fn s3_result_key(session_id: &str, tid: &str) -> String {
+pub fn s3_result_key(session_id: &str, tid: &str) -> String {
     format!("sessions/{session_id}/tasks/{tid}.result")
 }
-pub(crate) fn s3_status_key(session_id: &str, tid: &str) -> String {
+pub fn s3_status_key(session_id: &str, tid: &str) -> String {
     format!("sessions/{session_id}/tasks/{tid}.status")
 }
-pub(crate) fn s3_manifest_key(session_id: &str) -> String {
+pub fn s3_manifest_key(session_id: &str) -> String {
     format!("sessions/{session_id}/manifest.json")
 }
 
@@ -258,8 +258,8 @@ pub async fn run_session(
     let mut succeeded = 0usize;
 
     for payload in payloads {
-        for (val, err) in payload.results.into_iter().zip(payload.errors.into_iter()) {
-            let has_err = err.as_deref().map_or(false, |e| !e.is_empty());
+        for (val, err) in payload.results.into_iter().zip(payload.errors) {
+            let has_err = err.as_deref().is_some_and(|e| !e.is_empty());
             if has_err {
                 failed += 1;
                 all_results.push(None);
@@ -287,7 +287,7 @@ pub async fn run_session(
 
 // ---------- AWS config helper ----------
 
-async fn build_aws_config(region: &str) -> aws_config::SdkConfig {
+pub async fn build_aws_config(region: &str) -> aws_config::SdkConfig {
     let region_owned = region.to_owned();
     aws_config::defaults(BehaviorVersion::latest())
         .region(
@@ -300,7 +300,7 @@ async fn build_aws_config(region: &str) -> aws_config::SdkConfig {
 
 // ---------- S3 helpers ----------
 
-async fn upload_tasks(
+pub async fn upload_tasks(
     s3: &S3Client,
     bucket: &str,
     session_id: &str,
@@ -340,7 +340,7 @@ async fn upload_tasks(
     Ok(())
 }
 
-async fn write_manifest(s3: &S3Client, bucket: &str, manifest: &Manifest) -> Result<()> {
+pub async fn write_manifest(s3: &S3Client, bucket: &str, manifest: &Manifest) -> Result<()> {
     let key = s3_manifest_key(&manifest.session_id);
     let data = serde_json::to_vec(manifest)?;
     s3.put_object()
@@ -428,8 +428,13 @@ async fn launch_workers(
     while launched < task_count {
         let end = (launched + wave_size).min(task_count);
         for i in launched..end {
-            run_one_task(ecs, cfg, &task_def_arn, fn_name, i, &subnets, &sg, opts)
-                .await?;
+            run_one_task(ecs, cfg, &TaskLaunchCtx {
+                task_def_arn: &task_def_arn,
+                fn_name,
+                index: i,
+                subnets: &subnets,
+                sg: &sg,
+            }, opts).await?;
         }
         launched = end;
     }
@@ -447,16 +452,25 @@ fn compute_wave_size(quota_vcpu: f64, cpu_per_task: u32, task_count: usize) -> u
     task_count
 }
 
+struct TaskLaunchCtx<'a> {
+    task_def_arn: &'a str,
+    fn_name: &'a str,
+    index: usize,
+    subnets: &'a [String],
+    sg: &'a str,
+}
+
 async fn run_one_task(
     ecs: &aws_sdk_ecs::Client,
     cfg: &Config,
-    task_def_arn: &str,
-    fn_name: &str,
-    index: usize,
-    subnets: &[String],
-    sg: &str,
+    ctx: &TaskLaunchCtx<'_>,
     opts: &RunOptions,
 ) -> Result<()> {
+    let task_def_arn = ctx.task_def_arn;
+    let fn_name = ctx.fn_name;
+    let index = ctx.index;
+    let subnets = ctx.subnets;
+    let sg = ctx.sg;
     let tid = task_id(index);
 
     // Per-task environment overrides (set at RunTask time)
@@ -608,7 +622,7 @@ async fn get_default_security_group(ec2: &aws_sdk_ec2::Client) -> Result<String>
 
 // ---------- Polling ----------
 
-async fn poll_results(
+pub async fn poll_results(
     s3: &S3Client,
     bucket: &str,
     session_id: &str,
@@ -665,7 +679,7 @@ async fn count_task_statuses(
 
 // ---------- Result download ----------
 
-async fn download_results(
+pub async fn download_results(
     s3: &S3Client,
     bucket: &str,
     session_id: &str,
