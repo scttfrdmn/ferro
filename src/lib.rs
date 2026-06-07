@@ -86,6 +86,8 @@ pub struct MapOptions {
     /// Full ECR image URI for the worker container.
     /// If empty, defaults to `{ecr_base_uri}/ferro-workers:{env_hash}`.
     pub(crate) image_uri: String,
+    /// CPU architecture: `"arm64"` for Graviton/Apple Silicon, `"x86_64"` (default) for Intel/AMD.
+    pub(crate) arch: String,
 }
 
 impl Default for MapOptions {
@@ -107,6 +109,7 @@ impl MapOptions {
             timeout_secs: 0,
             region: String::new(),
             image_uri: String::new(),
+            arch: String::new(),
         }
     }
 
@@ -173,6 +176,16 @@ impl MapOptions {
     #[must_use]
     pub fn image_uri(mut self, uri: impl Into<String>) -> Self {
         self.image_uri = uri.into();
+        self
+    }
+
+    /// Sets the CPU architecture for the worker container.
+    ///
+    /// Use `"arm64"` for Graviton (cheaper, more efficient) or `"x86_64"` (default)
+    /// for Intel/AMD. Must match the architecture of the container image.
+    #[must_use]
+    pub fn arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = arch.into();
         self
     }
 }

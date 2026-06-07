@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 use aws_config::BehaviorVersion;
 use aws_sdk_ecs::types::{
     AssignPublicIp, AwsVpcConfiguration, CapacityProviderStrategyItem, Compatibility,
-    ContainerDefinition, ContainerOverride, KeyValuePair, LaunchType, NetworkConfiguration,
-    NetworkMode, TaskOverride,
+    ContainerDefinition, ContainerOverride, CpuArchitecture, KeyValuePair, LaunchType,
+    LogConfiguration, LogDriver, NetworkConfiguration, NetworkMode, OsFamily, RuntimePlatform,
+    TaskOverride,
 };
 use aws_sdk_s3::Client as S3Client;
 use chrono::Utc;
@@ -125,6 +126,8 @@ pub struct RunOptions {
     pub region: String,
     /// Full ECR image URI for the worker container.
     pub image_uri: String,
+    /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for Intel/AMD.
+    pub arch: String,
 }
 
 impl RunOptions {
@@ -148,6 +151,11 @@ impl RunOptions {
                 opts.region.clone()
             },
             image_uri: opts.image_uri.clone(),
+            arch: if opts.arch.is_empty() {
+                "x86_64".to_string()
+            } else {
+                opts.arch.clone()
+            },
         }
     }
 }
@@ -186,7 +194,11 @@ pub async fn run_session(
     }
 
     let aws_cfg = build_aws_config(&opts.region).await;
-    let s3 = S3Client::new(&aws_cfg);
+    let s3 = S3Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&aws_cfg)
+            .force_path_style(true)
+            .build(),
+    );
     let ecs_client = aws_sdk_ecs::Client::new(&aws_cfg);
     let ec2_client = aws_sdk_ec2::Client::new(&aws_cfg);
 
@@ -388,11 +400,30 @@ async fn launch_workers(
             .build(),
     ];
 
+    let log_config = LogConfiguration::builder()
+        .log_driver(LogDriver::Awslogs)
+        .options("awslogs-group", "/burst/workers")
+        .options("awslogs-region", &opts.region)
+        .options("awslogs-stream-prefix", "worker")
+        .options("awslogs-create-group", "true")
+        .build()
+        .map_err(|e| FerroError::Aws(format!("building log configuration: {e}")))?;
+
     let container_def = ContainerDefinition::builder()
         .name("worker")
         .image(&opts.image_uri)
         .essential(true)
         .set_environment(Some(static_env))
+        .log_configuration(log_config)
+        .build();
+
+    let runtime_platform = RuntimePlatform::builder()
+        .cpu_architecture(if opts.arch == "arm64" {
+            CpuArchitecture::Arm64
+        } else {
+            CpuArchitecture::X8664
+        })
+        .operating_system_family(OsFamily::Linux)
         .build();
 
     let task_def_out = ecs
@@ -405,6 +436,7 @@ async fn launch_workers(
         .execution_role_arn(&cfg.execution_role_arn)
         .task_role_arn(&cfg.task_role_arn)
         .container_definitions(container_def)
+        .runtime_platform(runtime_platform)
         .send()
         .await
         .map_err(|e| FerroError::Aws(format!("registering task definition: {e}")))?;
