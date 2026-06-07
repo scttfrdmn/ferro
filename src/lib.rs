@@ -88,6 +88,9 @@ pub struct MapOptions {
     pub(crate) image_uri: String,
     /// CPU architecture: `"arm64"` for Graviton/Apple Silicon, `"x86_64"` (default) for Intel/AMD.
     pub(crate) arch: String,
+    /// If true, use tolerant-map behavior: return `None` for failed items instead of
+    /// returning `Err(FerroError::Partial)`.
+    pub(crate) tolerant: bool,
 }
 
 impl Default for MapOptions {
@@ -110,6 +113,7 @@ impl MapOptions {
             region: String::new(),
             image_uri: String::new(),
             arch: String::new(),
+            tolerant: false,
         }
     }
 
@@ -188,6 +192,15 @@ impl MapOptions {
         self.arch = arch.into();
         self
     }
+
+    /// If `true`, use tolerant-map behavior: return `None` for failed items instead of
+    /// returning `Err(FerroError::Partial)`. Infrastructure errors (S3, ECS, etc.) still
+    /// propagate as `Err`.
+    #[must_use]
+    pub fn tolerant(mut self, v: bool) -> Self {
+        self.tolerant = v;
+        self
+    }
 }
 
 // ---------- map ----------
@@ -230,6 +243,52 @@ where
                 FerroError::Aws(format!("result[{i}] is null but no partial error was raised"))
             })?;
             serde_json::from_value::<U>(val).map_err(FerroError::from)
+        })
+        .collect()
+}
+
+// ---------- map_tolerant ----------
+
+/// Like [`map`] but never returns [`FerroError::Partial`].
+///
+/// Returns `Vec<Option<U>>` — `None` where an individual item's function
+/// invocation failed, `Some(U)` where it succeeded. Only returns `Err` for
+/// infrastructure failures (S3 upload/download, ECS launch, etc.).
+///
+/// # Errors
+/// - [`FerroError::Config`] — config file missing or invalid
+/// - [`FerroError::CostLimit`] — estimated cost exceeds `opts.max_cost`
+/// - [`FerroError::Timeout`] — polling timed out
+/// - [`FerroError::Aws`] — AWS API error
+pub async fn map_tolerant<T, U>(
+    fn_name: &str,
+    items: Vec<T>,
+    opts: MapOptions,
+) -> Result<Vec<Option<U>>>
+where
+    T: Serialize + Send + 'static,
+    U: DeserializeOwned + Send + 'static,
+{
+    let opts = opts.tolerant(true);
+    let cfg = load_config()?;
+    let run_opts = session::RunOptions::from_map_options(&opts, &cfg);
+
+    let items_json: Vec<serde_json::Value> = items
+        .into_iter()
+        .map(|item| serde_json::to_value(item).map_err(FerroError::from))
+        .collect::<Result<Vec<_>>>()?;
+
+    let raw_results = session::run_session(&cfg, items_json, fn_name, &run_opts).await?;
+
+    // Deserialize each Option<Value> → Option<U>
+    raw_results
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            None => Ok(None),
+            Some(val) => serde_json::from_value::<U>(val)
+                .map(Some)
+                .map_err(|e| FerroError::Aws(format!("deserializing result[{i}]: {e}"))),
         })
         .collect()
 }
@@ -284,6 +343,38 @@ impl Pool {
                     ))
                 })?;
                 serde_json::from_value::<U>(val).map_err(FerroError::from)
+            })
+            .collect()
+    }
+
+    /// Like [`Pool::map`] but never returns [`FerroError::Partial`].
+    ///
+    /// Returns `Vec<Option<U>>` — `None` where an individual item failed,
+    /// `Some(U)` where it succeeded.
+    pub async fn map_tolerant<T, U>(&self, fn_name: &str, items: Vec<T>) -> Result<Vec<Option<U>>>
+    where
+        T: Serialize + Send + 'static,
+        U: DeserializeOwned + Send + 'static,
+    {
+        let tolerant_opts = self.opts.clone().tolerant(true);
+        let run_opts = session::RunOptions::from_map_options(&tolerant_opts, &self.cfg);
+
+        let items_json: Vec<serde_json::Value> = items
+            .into_iter()
+            .map(|item| serde_json::to_value(item).map_err(FerroError::from))
+            .collect::<Result<Vec<_>>>()?;
+
+        let raw_results =
+            session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
+
+        raw_results
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                None => Ok(None),
+                Some(val) => serde_json::from_value::<U>(val)
+                    .map(Some)
+                    .map_err(|e| FerroError::Aws(format!("deserializing result[{i}]: {e}"))),
             })
             .collect()
     }

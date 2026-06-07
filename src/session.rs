@@ -128,6 +128,9 @@ pub struct RunOptions {
     pub image_uri: String,
     /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for Intel/AMD.
     pub arch: String,
+    /// If true, return `Ok` with `None` entries for failed items instead of
+    /// returning `Err(FerroError::Partial)`.
+    pub tolerant: bool,
 }
 
 impl RunOptions {
@@ -156,6 +159,7 @@ impl RunOptions {
             } else {
                 opts.arch.clone()
             },
+            tolerant: opts.tolerant,
         }
     }
 }
@@ -283,7 +287,7 @@ pub async fn run_session(
         }
     }
 
-    if failed > 0 {
+    if failed > 0 && !opts.tolerant {
         tracing::warn!(failed = failed, succeeded = succeeded, "ferro partial failure");
         return Err(FerroError::Partial {
             results: all_results,
@@ -293,7 +297,15 @@ pub async fn run_session(
         });
     }
 
-    tracing::info!(succeeded = succeeded, "ferro session complete");
+    if failed > 0 {
+        tracing::warn!(
+            failed = failed,
+            succeeded = succeeded,
+            "ferro partial failure (tolerant mode — returning None for failed items)"
+        );
+    } else {
+        tracing::info!(succeeded = succeeded, "ferro session complete");
+    }
     Ok(all_results)
 }
 

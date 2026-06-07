@@ -170,6 +170,100 @@ fn test_register_macro() {
     assert_eq!(result, serde_json::json!(42));
 }
 
+// ---------- map_tolerant result assembly ----------
+
+/// Tests that the tolerant result assembly logic correctly converts
+/// `Vec<Option<Value>>` (with Nones for failed items) into `Vec<Option<U>>`.
+#[test]
+fn test_map_tolerant_assembles_option_results() {
+    // Simulate what run_session returns in tolerant mode:
+    // items [0, 1, 2] where item 1 failed → [Some(0), None, Some(4)]
+    let raw: Vec<Option<serde_json::Value>> = vec![
+        Some(serde_json::json!(0)),
+        None,
+        Some(serde_json::json!(4)),
+    ];
+
+    // Replicate the map_tolerant deserialization step inline
+    let results: Vec<Option<i64>> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(_i, v)| match v {
+            None => Ok(None),
+            Some(val) => serde_json::from_value::<i64>(val).map(Some),
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("deserialization should succeed");
+
+    assert_eq!(results[0], Some(0));
+    assert_eq!(results[1], None);
+    assert_eq!(results[2], Some(4));
+}
+
+/// Tests that a fully-successful run in tolerant mode still returns all
+/// Some values (no Nones inserted for good results).
+#[test]
+fn test_map_tolerant_all_success_returns_all_some() {
+    let raw: Vec<Option<serde_json::Value>> = vec![
+        Some(serde_json::json!(2)),
+        Some(serde_json::json!(4)),
+        Some(serde_json::json!(6)),
+    ];
+
+    let results: Vec<Option<i64>> = raw
+        .into_iter()
+        .map(|v| v.map(|val| serde_json::from_value::<i64>(val).unwrap()))
+        .collect();
+
+    assert!(results.iter().all(|r| r.is_some()));
+    assert_eq!(results, vec![Some(2), Some(4), Some(6)]);
+}
+
+/// Tests that a fully-failed run in tolerant mode returns all Nones.
+#[test]
+fn test_map_tolerant_all_failed_returns_all_none() {
+    let raw: Vec<Option<serde_json::Value>> = vec![None, None, None];
+
+    let results: Vec<Option<i64>> = raw
+        .into_iter()
+        .map(|v| v.map(|val| serde_json::from_value::<i64>(val).unwrap()))
+        .collect();
+
+    assert!(results.iter().all(|r| r.is_none()));
+}
+
+/// Verifies that RunOptions correctly carries `tolerant = true` when built
+/// from a tolerant MapOptions.
+#[test]
+fn test_run_options_tolerant_flag_propagates() {
+    use ferro::session::RunOptions;
+
+    // We can't call load_config() in a unit test, so build a minimal config inline
+    let cfg = ferro::config::Config {
+        region: "us-east-1".to_string(),
+        s3_bucket: "test-bucket".to_string(),
+        ecs_cluster: "test-cluster".to_string(),
+        ecr_base_uri: "123.dkr.ecr.us-east-1.amazonaws.com".to_string(),
+        execution_role_arn: "arn:aws:iam::123:role/exec".to_string(),
+        task_role_arn: "arn:aws:iam::123:role/task".to_string(),
+        default_workers: 10,
+        default_cpu: 1,
+        default_memory_gb: 2,
+        max_cost_per_job: 10.0,
+        backend: "fargate".to_string(),
+        spot: false,
+        fargate_quota_vcpu: 256.0,
+    };
+
+    let opts_non_tolerant = ferro::MapOptions::new();
+    let run_opts = RunOptions::from_map_options(&opts_non_tolerant, &cfg);
+    assert!(!run_opts.tolerant, "tolerant should default to false");
+
+    let opts_tolerant = ferro::MapOptions::new().tolerant(true);
+    let run_opts_t = RunOptions::from_map_options(&opts_tolerant, &cfg);
+    assert!(run_opts_t.tolerant, "tolerant should be true after .tolerant(true)");
+}
+
 // ---------- S3 integration (requires BURST_INTEGRATION_TEST=1) ----------
 // Tests the full S3 orchestration path: upload tasks, simulate workers writing
 // results, poll for completion, download and verify results.
