@@ -1,0 +1,3 @@
+/target/
+# Cargo.lock is intentionally omitted for libraries (not committed)
+Cargo.lock
