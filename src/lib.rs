@@ -45,10 +45,13 @@
 //! ```
 
 pub mod config;
+mod ecs;
 pub mod errors;
 pub mod registry;
 pub mod serialize;
 pub mod session;
+mod store;
+mod watch;
 pub mod worker;
 
 pub use config::{load_config, Config};
@@ -240,7 +243,9 @@ where
         .enumerate()
         .map(|(i, v)| {
             let val = v.ok_or_else(|| {
-                FerroError::Aws(format!("result[{i}] is null but no partial error was raised"))
+                FerroError::Aws(format!(
+                    "result[{i}] is null but no partial error was raised"
+                ))
             })?;
             serde_json::from_value::<U>(val).map_err(FerroError::from)
         })
@@ -330,8 +335,7 @@ impl Pool {
             .map(|item| serde_json::to_value(item).map_err(FerroError::from))
             .collect::<Result<Vec<_>>>()?;
 
-        let raw_results =
-            session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
+        let raw_results = session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
 
         raw_results
             .into_iter()
@@ -364,8 +368,7 @@ impl Pool {
             .map(|item| serde_json::to_value(item).map_err(FerroError::from))
             .collect::<Result<Vec<_>>>()?;
 
-        let raw_results =
-            session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
+        let raw_results = session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
 
         raw_results
             .into_iter()

@@ -141,7 +141,12 @@ fn test_register_and_call_struct() {
 
     ferro::registry::register(
         "scale_point",
-        |p: Point| -> std::result::Result<Point, String> { Ok(Point { x: p.x * 2.0, y: p.y * 2.0 }) },
+        |p: Point| -> std::result::Result<Point, String> {
+            Ok(Point {
+                x: p.x * 2.0,
+                y: p.y * 2.0,
+            })
+        },
     );
 
     let input = serde_json::json!({"x": 3.0, "y": 4.0});
@@ -165,7 +170,9 @@ fn test_call_unregistered_returns_error() {
 
 #[test]
 fn test_register_macro() {
-    ferro::register!("macro_fn", |x: i32| -> std::result::Result<i32, String> { Ok(x + 1) });
+    ferro::register!("macro_fn", |x: i32| -> std::result::Result<i32, String> {
+        Ok(x + 1)
+    });
     let result = call_registered("macro_fn", serde_json::json!(41)).expect("macro_fn call");
     assert_eq!(result, serde_json::json!(42));
 }
@@ -178,17 +185,13 @@ fn test_register_macro() {
 fn test_map_tolerant_assembles_option_results() {
     // Simulate what run_session returns in tolerant mode:
     // items [0, 1, 2] where item 1 failed → [Some(0), None, Some(4)]
-    let raw: Vec<Option<serde_json::Value>> = vec![
-        Some(serde_json::json!(0)),
-        None,
-        Some(serde_json::json!(4)),
-    ];
+    let raw: Vec<Option<serde_json::Value>> =
+        vec![Some(serde_json::json!(0)), None, Some(serde_json::json!(4))];
 
     // Replicate the map_tolerant deserialization step inline
     let results: Vec<Option<i64>> = raw
         .into_iter()
-        .enumerate()
-        .map(|(_i, v)| match v {
+        .map(|v| match v {
             None => Ok(None),
             Some(val) => serde_json::from_value::<i64>(val).map(Some),
         })
@@ -261,7 +264,10 @@ fn test_run_options_tolerant_flag_propagates() {
 
     let opts_tolerant = ferro::MapOptions::new().tolerant(true);
     let run_opts_t = RunOptions::from_map_options(&opts_tolerant, &cfg);
-    assert!(run_opts_t.tolerant, "tolerant should be true after .tolerant(true)");
+    assert!(
+        run_opts_t.tolerant,
+        "tolerant should be true after .tolerant(true)"
+    );
 }
 
 // ---------- S3 integration (requires BURST_INTEGRATION_TEST=1) ----------
@@ -281,14 +287,15 @@ async fn test_s3_task_upload_poll_collect() {
     }
 
     use aws_sdk_s3::Client as S3Client;
+    use ferro::serialize::serialize_result;
     use ferro::session::{
         build_aws_config, download_results, poll_results, s3_result_key, s3_status_key,
         upload_tasks, Manifest, LIBRARY_VERSION,
     };
-    use ferro::serialize::serialize_result;
 
     let region = std::env::var("AWS_DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let bucket = std::env::var("FERRO_TEST_BUCKET").unwrap_or_else(|_| "burst-us-east-1".to_string());
+    let bucket =
+        std::env::var("FERRO_TEST_BUCKET").unwrap_or_else(|_| "burst-us-east-1".to_string());
 
     let aws_cfg = build_aws_config(&region).await;
     let s3 = S3Client::new(&aws_cfg);
@@ -309,9 +316,15 @@ async fn test_s3_task_upload_poll_collect() {
     let session_id = generate_session_id();
 
     // Upload task files
-    upload_tasks(&s3, &bucket, &session_id, "s3_integration_double", chunks.clone())
-        .await
-        .expect("upload_tasks");
+    upload_tasks(
+        &s3,
+        &bucket,
+        &session_id,
+        "s3_integration_double",
+        chunks.clone(),
+    )
+    .await
+    .expect("upload_tasks");
 
     // Write manifest
     use ferro::session::write_manifest;
@@ -338,7 +351,9 @@ async fn test_s3_task_upload_poll_collect() {
         env_hash: String::new(),
         library_version: LIBRARY_VERSION.to_string(),
     };
-    write_manifest(&s3, &bucket, &manifest).await.expect("write_manifest");
+    write_manifest(&s3, &bucket, &manifest)
+        .await
+        .expect("write_manifest");
 
     // Simulate workers: process each chunk and write result + status files
     for (i, chunk) in chunks.iter().enumerate() {
@@ -387,5 +402,8 @@ async fn test_s3_task_upload_poll_collect() {
         .collect();
 
     let expected: Vec<i64> = (0i64..12).map(|x| x * 2).collect();
-    assert_eq!(flat, expected, "results do not match expected doubled values");
+    assert_eq!(
+        flat, expected,
+        "results do not match expected doubled values"
+    );
 }
