@@ -8,9 +8,11 @@ Part of the [burst family](https://github.com/scttfrdmn/burst-core): the same pa
 
 ## Install
 
+ferro is not on crates.io: the crates.io name `ferro` belongs to an unrelated crate, so `ferro = "0.1"` or `cargo add ferro` installs the wrong one (see [#5](https://github.com/scttfrdmn/ferro/issues/5)). Use the git dependency, pinned to a release tag if you like:
+
 ```toml
 [dependencies]
-ferro = "0.1"
+ferro = { git = "https://github.com/scttfrdmn/ferro", tag = "v0.2.0" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -164,7 +166,7 @@ let r2: Vec<Output> = pool.map("square", batch2).await?;
 ```rust
 use ferro::FerroError;
 
-match ferro::map("square", items, opts).await {
+match ferro::map::<Item, Output>("square", items, opts).await {
     Ok(results) => { /* all succeeded */ }
     Err(FerroError::Partial { results, errors, failed, succeeded }) => {
         eprintln!("{failed} items failed, {succeeded} succeeded");

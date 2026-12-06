@@ -1,6 +1,41 @@
 use thiserror::Error;
 
 /// All errors that can be returned by ferro operations.
+///
+/// Handling the errors of a [`map`](crate::map) call (the README's example;
+/// `map` needs its item and output types spelled out when nothing else
+/// constrains them):
+///
+/// ```rust,no_run
+/// # use serde::{Deserialize, Serialize};
+/// # #[derive(Serialize, Deserialize)]
+/// # struct Item { value: f64 }
+/// # #[derive(Serialize, Deserialize)]
+/// # struct Output { squared: f64 }
+/// # async fn run(items: Vec<Item>, opts: ferro::MapOptions) {
+/// use ferro::FerroError;
+///
+/// match ferro::map::<Item, Output>("square", items, opts).await {
+///     Ok(results) => { /* all succeeded */ }
+///     Err(FerroError::Partial { results, errors, failed, succeeded }) => {
+///         eprintln!("{failed} items failed, {succeeded} succeeded");
+///         // results[i] is Some(val) for successes, None for failures
+///         // errors[i]  is Some("msg") for failures, None for successes
+///     }
+///     Err(FerroError::Timeout { session_id, timeout_seconds, status }) => {
+///         // ferro has stopped the session's workers and cleaned up.
+///         eprintln!(
+///             "session {session_id} timed out after {timeout_seconds}s: {}/{} tasks done",
+///             status.tasks_complete, status.tasks_total
+///         );
+///     }
+///     Err(FerroError::Quota { quota_name, quota_value, .. }) => {
+///         eprintln!("{quota_name} is {quota_value} vCPUs, too low for even one worker");
+///     }
+///     Err(e) => eprintln!("error: {e}"),
+/// }
+/// # }
+/// ```
 #[derive(Debug, Error)]
 pub enum FerroError {
     /// Configuration error (missing file, invalid JSON, missing field).

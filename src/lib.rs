@@ -80,7 +80,7 @@ use serde::Serialize;
 pub struct MapOptions {
     /// Number of ECS workers to launch.
     pub(crate) workers: usize,
-    /// vCPUs per worker (valid Fargate values: 0.25, 0.5, 1, 2, 4, 8, 16).
+    /// vCPUs per worker (valid Fargate values: 1, 2, 4, 8, 16).
     pub(crate) cpu: u32,
     /// Memory in GB per worker.
     pub(crate) memory_gb: u32,
@@ -141,7 +141,8 @@ impl MapOptions {
         self
     }
 
-    /// Sets the number of vCPUs per worker.
+    /// Sets the number of vCPUs per worker: 1, 2, 4, 8 or 16 (Fargate's
+    /// whole-vCPU sizes).
     #[must_use]
     pub fn cpu(mut self, cpu: u32) -> Self {
         self.cpu = cpu;

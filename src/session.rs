@@ -25,8 +25,8 @@ use crate::serialize::{deserialize_result, deserialize_task, serialize_task, Res
 use crate::store::{ObjectStore, S3Store};
 use crate::watch::TaskWatcher;
 
-/// Library version embedded in manifests.
-pub const LIBRARY_VERSION: &str = "0.1.0";
+/// Library version embedded in manifests: the crate version.
+pub const LIBRARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------- ID helpers ----------
 
@@ -1097,6 +1097,12 @@ pub(crate) fn failed_task_payload(n: usize, msg: &str) -> ResultPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifests_report_the_crate_version() {
+        assert_eq!(LIBRARY_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(LIBRARY_VERSION, "0.2.0");
+    }
     use crate::ecs::fake::FakeCluster;
     use crate::ecs::{ContainerState, EcsTask};
     use crate::serialize::serialize_result;
