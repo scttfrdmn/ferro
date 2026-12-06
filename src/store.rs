@@ -14,6 +14,9 @@ pub(crate) trait ObjectStore: Clone + Send + Sync + 'static {
 
     /// Writes `body` at `key`, replacing any existing object.
     fn put(&self, key: &str, body: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+
+    /// Deletes the objects at `keys`; missing keys are not an error.
+    fn delete_all(&self, keys: &[String]) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// An [`ObjectStore`] backed by one S3 bucket.
@@ -72,6 +75,42 @@ impl ObjectStore for S3Store {
             .map_err(|e| FerroError::Aws(format!("writing s3://{}/{key}: {e}", self.bucket)))?;
         Ok(())
     }
+
+    async fn delete_all(&self, keys: &[String]) -> Result<()> {
+        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+        // DeleteObjects takes at most 1000 keys.
+        for batch in keys.chunks(1000) {
+            let objects = batch
+                .iter()
+                .map(|k| ObjectIdentifier::builder().key(k).build())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| FerroError::Aws(format!("building delete request: {e}")))?;
+            let delete = Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .map_err(|e| FerroError::Aws(format!("building delete request: {e}")))?;
+            let out = self
+                .client
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(delete)
+                .send()
+                .await
+                .map_err(|e| {
+                    FerroError::Aws(format!("deleting objects in s3://{}: {e}", self.bucket))
+                })?;
+            if let Some(err) = out.errors().first() {
+                return Err(FerroError::Aws(format!(
+                    "deleting s3://{}/{}: {}",
+                    self.bucket,
+                    err.key().unwrap_or_default(),
+                    err.message().unwrap_or_default()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +150,10 @@ pub(crate) mod mem {
                 .map(|b| String::from_utf8_lossy(b).into_owned())
         }
 
+        pub(crate) fn keys(&self) -> Vec<String> {
+            self.objects.lock().unwrap().keys().cloned().collect()
+        }
+
         pub(crate) fn fail_reads_of(&self, key: &str) {
             self.failing.lock().unwrap().push(key.to_string());
         }
@@ -126,6 +169,14 @@ pub(crate) mod mem {
 
         async fn put(&self, key: &str, body: Vec<u8>) -> Result<()> {
             self.insert(key, body);
+            Ok(())
+        }
+
+        async fn delete_all(&self, keys: &[String]) -> Result<()> {
+            let mut objects = self.objects.lock().unwrap();
+            for k in keys {
+                objects.remove(k);
+            }
             Ok(())
         }
     }

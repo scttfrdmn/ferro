@@ -49,9 +49,11 @@
 //! ```
 
 pub mod config;
+pub mod cost;
 mod ecs;
 pub mod errors;
 pub mod image;
+mod quota;
 pub mod registry;
 pub mod serialize;
 pub mod session;
@@ -60,7 +62,7 @@ mod watch;
 pub mod worker;
 
 pub use config::{load_config, Config};
-pub use errors::{FerroError, Result};
+pub use errors::{FerroError, Result, SessionStatus};
 pub use image::{setup, SetupOptions};
 pub use registry::register;
 pub use worker::{is_worker, run_worker};
@@ -89,6 +91,8 @@ pub struct MapOptions {
     pub(crate) spot: Option<bool>,
     /// Maximum cost ceiling in USD/hr. Returns [`FerroError::CostLimit`] if exceeded.
     pub(crate) max_cost: f64,
+    /// Cost alert threshold in USD/hr: above it, a warning line is printed.
+    pub(crate) cost_alert: f64,
     /// Timeout in seconds. Returns [`FerroError::Timeout`] if exceeded.
     pub(crate) timeout_secs: u64,
     /// Override AWS region from config.
@@ -121,6 +125,7 @@ impl MapOptions {
             backend: String::new(),
             spot: None,
             max_cost: 0.0,
+            cost_alert: 0.0,
             timeout_secs: 0,
             region: String::new(),
             image_uri: String::new(),
@@ -164,14 +169,28 @@ impl MapOptions {
         self
     }
 
-    /// Sets a maximum cost ceiling in USD/hr.
+    /// Sets a maximum cost ceiling in USD per hour: if the estimated hourly
+    /// cost of the requested workers exceeds it, `map` returns
+    /// [`FerroError::CostLimit`] before launching anything. Overrides the
+    /// config file's `max_cost_per_job`, which is compared the same way.
     #[must_use]
     pub fn max_cost(mut self, usd: f64) -> Self {
         self.max_cost = usd;
         self
     }
 
-    /// Sets a timeout in seconds for waiting on results.
+    /// Prints `⚠ Estimated cost exceeds alert threshold of $X` when the
+    /// estimated hourly cost exceeds `usd`. Overrides the config file's
+    /// `cost_alert_threshold`.
+    #[must_use]
+    pub fn cost_alert(mut self, usd: f64) -> Self {
+        self.cost_alert = usd;
+        self
+    }
+
+    /// Sets a timeout in seconds for waiting on results. There is no default
+    /// timeout. When it passes, `map` stops the session's workers, cleans up
+    /// and returns [`FerroError::Timeout`].
     #[must_use]
     pub fn timeout(mut self, secs: u64) -> Self {
         self.timeout_secs = secs;

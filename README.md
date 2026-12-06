@@ -103,9 +103,12 @@ ferro reads `~/.burst/config.json` (or `$BURST_CONFIG_PATH`):
   "default_memory_gb": 4,
   "backend": "fargate",
   "spot": false,
-  "fargate_quota_vcpu": 4000
+  "max_cost_per_job": null,
+  "cost_alert_threshold": null
 }
 ```
+
+`max_cost_per_job` and `cost_alert_threshold` are USD per hour of the job's workers (`null` or `0` = none), compared with the estimate before launch. `MapOptions::max_cost` and `MapOptions::cost_alert` override them. `fargate_quota_vcpu`, if present, is used only when the Fargate vCPU quota cannot be read from Service Quotas.
 
 Run `burst-core setup` (from the [burst-core](https://github.com/scttfrdmn/burst-core) CLI) to create this file and provision AWS resources.
 
@@ -118,11 +121,33 @@ MapOptions::new()
     .memory_gb(4)      // GB RAM per task
     .spot(true)        // use Fargate Spot (cheaper, interruptible)
     .max_cost(5.0)     // abort if estimated cost > $5/hr
-    .timeout(600)      // seconds before FerroError::Timeout
+    .cost_alert(2.0)   // warn if estimated cost > $2/hr
+    .timeout(600)      // seconds before FerroError::Timeout (no default)
     .region("us-east-1")
     .arch("arm64")     // Graviton workers; default "x86_64"
     .image_uri("123.dkr.ecr.us-west-2.amazonaws.com/my-image:latest") // instead of ferro::setup()'s image
 ```
+
+## What `map` does and prints
+
+`map` prints the burst family's standard progress and cost lines to stdout:
+
+```
+🚀 Starting burst cluster with 20 workers
+💰 Estimated cost: ~$1.97/hour
+📊 Processing 1000 items with 20 workers
+📦 Created 20 chunks (avg 50 items per chunk)
+🚀 Submitting tasks...
+✓ Submitted 20 tasks
+⏳ Progress: 20/20 tasks (48.2s elapsed)
+
+✓ Completed in 48.2s
+💰 Actual cost: $0.03
+```
+
+- **Quota**: ferro reads your Fargate vCPU quota from Service Quotas (the Spot quota for Spot jobs). If it fits fewer workers than requested, ferro prints two `⚠` lines and uses that many. If it fits none, `map` returns `FerroError::Quota` before writing anything.
+- **Failures**: a failed item, or a chunk whose worker failed as a whole (task unreadable, crash, OOM kill, Spot interruption), comes back as `FerroError::Partial` with every other result. ferro asks ECS every 15 seconds whether workers are still alive, so a dead worker fails its chunk instead of being waited on.
+- **Cleanup**: when `map` returns, the session's task files are deleted and its task definition is deregistered. After an error or a timeout, its still-running workers are stopped first. The manifest (`sessions/{id}/manifest.json`) is kept and ends with status `complete` or `failed`, task counts and the actual cost.
 
 ## Reusing config with Pool
 
@@ -146,8 +171,15 @@ match ferro::map("square", items, opts).await {
         // results[i] is Some(val) for successes, None for failures
         // errors[i]  is Some("msg") for failures, None for successes
     }
-    Err(FerroError::Timeout { session_id }) => {
-        eprintln!("timed out: session {session_id}");
+    Err(FerroError::Timeout { session_id, timeout_seconds, status }) => {
+        // ferro has stopped the session's workers and cleaned up.
+        eprintln!(
+            "session {session_id} timed out after {timeout_seconds}s: {}/{} tasks done",
+            status.tasks_complete, status.tasks_total
+        );
+    }
+    Err(FerroError::Quota { quota_name, quota_value, .. }) => {
+        eprintln!("{quota_name} is {quota_value} vCPUs, too low for even one worker");
     }
     Err(e) => eprintln!("error: {e}"),
 }

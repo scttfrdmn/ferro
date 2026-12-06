@@ -45,6 +45,12 @@ pub(crate) trait Cluster: Send + Sync {
         &self,
         session_id: &str,
     ) -> impl Future<Output = Result<Vec<EcsTask>>> + Send;
+
+    /// Stops a running task.
+    fn stop_task(&self, task_arn: &str, reason: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Deregisters a task definition revision.
+    fn deregister_task_definition(&self, arn: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// A [`Cluster`] backed by the ECS API.
@@ -100,6 +106,28 @@ impl Cluster for EcsCluster {
             tasks.extend(out.tasks().iter().map(ecs_task_from));
         }
         Ok(tasks)
+    }
+
+    async fn stop_task(&self, task_arn: &str, reason: &str) -> Result<()> {
+        self.client
+            .stop_task()
+            .cluster(&self.cluster)
+            .task(task_arn)
+            .reason(reason)
+            .send()
+            .await
+            .map_err(|e| FerroError::Aws(format!("stopping task {task_arn}: {e}")))?;
+        Ok(())
+    }
+
+    async fn deregister_task_definition(&self, arn: &str) -> Result<()> {
+        self.client
+            .deregister_task_definition()
+            .task_definition(arn)
+            .send()
+            .await
+            .map_err(|e| FerroError::Aws(format!("deregistering task definition {arn}: {e}")))?;
+        Ok(())
     }
 }
 
@@ -184,6 +212,10 @@ pub(crate) mod fake {
         /// If set, `list_session_tasks` fails with this message.
         pub(crate) error: Arc<Mutex<Option<String>>>,
         pub(crate) list_calls: Arc<Mutex<usize>>,
+        /// ARNs passed to `stop_task`, in order.
+        pub(crate) stopped: Arc<Mutex<Vec<String>>>,
+        /// ARNs passed to `deregister_task_definition`, in order.
+        pub(crate) deregistered: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeCluster {
@@ -207,6 +239,16 @@ pub(crate) mod fake {
                 return Err(FerroError::Aws(msg));
             }
             Ok(self.tasks.lock().unwrap().clone())
+        }
+
+        async fn stop_task(&self, task_arn: &str, _reason: &str) -> Result<()> {
+            self.stopped.lock().unwrap().push(task_arn.to_string());
+            Ok(())
+        }
+
+        async fn deregister_task_definition(&self, arn: &str) -> Result<()> {
+            self.deregistered.lock().unwrap().push(arn.to_string());
+            Ok(())
         }
     }
 }

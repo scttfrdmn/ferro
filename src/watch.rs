@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::cost::progress_line;
 use crate::ecs::{stopped_task, stopped_task_reason, Cluster, EcsTask};
-use crate::errors::{FerroError, Result};
+use crate::errors::{FerroError, Result, SessionStatus};
 use crate::session::{s3_error_key, s3_status_key, task_id};
 use crate::store::ObjectStore;
 
@@ -36,6 +37,14 @@ pub(crate) struct TaskWatcher<'a, S, C> {
     /// Last status read per task index.
     statuses: Vec<String>,
     liveness_warned: bool,
+    started: Instant,
+    /// Print a progress line whenever the number of finished tasks changes.
+    pub(crate) progress: bool,
+    last_progress: Option<usize>,
+    /// Reported in [`FerroError::Timeout`].
+    pub(crate) timeout_secs: u64,
+    /// Reported in [`FerroError::Timeout`]'s status, USD per hour.
+    pub(crate) cost_estimate: f64,
 }
 
 impl<'a, S: ObjectStore, C: Cluster> TaskWatcher<'a, S, C> {
@@ -53,6 +62,27 @@ impl<'a, S: ObjectStore, C: Cluster> TaskWatcher<'a, S, C> {
             liveness_every: LIVENESS_CHECK_INTERVAL,
             statuses: vec![String::new(); task_count],
             liveness_warned: false,
+            started: Instant::now(),
+            progress: false,
+            last_progress: None,
+            timeout_secs: 0,
+            cost_estimate: 0.0,
+        }
+    }
+
+    /// The session's state as last read, with `status` as its status.
+    pub(crate) fn session_status(&self, status: &str) -> SessionStatus {
+        let (done, failed) = self.counts();
+        SessionStatus {
+            session_id: self.session_id.to_string(),
+            status: status.to_string(),
+            tasks_total: self.statuses.len(),
+            tasks_complete: done,
+            tasks_failed: failed,
+            workers_active: 0,
+            elapsed_seconds: self.started.elapsed().as_secs_f64(),
+            cost_actual: 0.0,
+            cost_estimate: self.cost_estimate,
         }
     }
 
@@ -81,6 +111,13 @@ impl<'a, S: ObjectStore, C: Cluster> TaskWatcher<'a, S, C> {
                 total = self.statuses.len(),
                 "ferro polling status"
             );
+            if self.progress && self.last_progress != Some(done + failed) {
+                println!(
+                    "{}",
+                    progress_line(done + failed, self.statuses.len(), self.started.elapsed())
+                );
+                self.last_progress = Some(done + failed);
+            }
             if self.all_terminal(start, end) {
                 return Ok(());
             }
@@ -90,6 +127,8 @@ impl<'a, S: ObjectStore, C: Cluster> TaskWatcher<'a, S, C> {
                 if now >= dl {
                     return Err(FerroError::Timeout {
                         session_id: self.session_id.to_string(),
+                        timeout_seconds: self.timeout_secs,
+                        status: Box::new(self.session_status("running")),
                     });
                 }
                 pause = pause.min(dl - now);
@@ -303,6 +342,43 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FerroError::Timeout { .. }), "{err:?}");
         assert_eq!(store.text(&status_key(0)).as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn timeout_reports_seconds_and_status() {
+        let store = MemStore::new();
+        store.insert(&status_key(0), "done");
+        store.insert(&status_key(1), "partial");
+        store.insert(&status_key(2), "running");
+        let mut w = fast(&store, None, 3);
+        w.timeout_secs = 30;
+        w.cost_estimate = 1.5;
+        let err = w
+            .wait(0, 3, Some(Instant::now() + Duration::from_millis(20)))
+            .await
+            .unwrap_err();
+        match err {
+            FerroError::Timeout {
+                session_id,
+                timeout_seconds,
+                status,
+            } => {
+                assert_eq!(session_id, SID);
+                assert_eq!(timeout_seconds, 30);
+                assert_eq!(status.status, "running");
+                assert_eq!(
+                    (
+                        status.tasks_total,
+                        status.tasks_complete,
+                        status.tasks_failed
+                    ),
+                    (3, 1, 1)
+                );
+                assert_eq!(status.cost_estimate, 1.5);
+                assert!(status.elapsed_seconds > 0.0);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -46,13 +46,25 @@ pub struct Config {
     #[serde(default)]
     pub spot: bool,
 
-    /// Fargate vCPU quota (used to limit wave size).
-    #[serde(default)]
+    /// Fargate vCPU quota, used when the Service Quotas API cannot be read
+    /// (0 = unknown).
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub fargate_quota_vcpu: f64,
 
-    /// Maximum allowed cost per job in USD (0 = unlimited).
-    #[serde(default)]
+    /// Maximum estimated cost in USD per hour of the job's workers (`null`
+    /// or 0 = unlimited). See [`MapOptions::max_cost`](crate::MapOptions::max_cost).
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub max_cost_per_job: f64,
+
+    /// Print a warning when the estimated hourly cost exceeds this many USD
+    /// (`null` or 0 = no alert).
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub cost_alert_threshold: f64,
+}
+
+/// Reads a number that may be `null`, as in the contract's example config.
+fn null_as_zero<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
 }
 
 fn default_workers() -> usize {
@@ -96,4 +108,49 @@ fn config_path() -> Result<PathBuf> {
     let home = dirs::home_dir()
         .ok_or_else(|| FerroError::Config("cannot determine home directory".to_string()))?;
     Ok(home.join(".burst").join("config.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_contract_example_config() {
+        // ARCHITECTURE.md, "Configuration".
+        let cfg: Config = serde_json::from_str(
+            r#"{
+              "region": "us-east-1",
+              "s3_bucket": "burst-123456789012-us-east-1",
+              "ecs_cluster": "burst-cluster",
+              "ecr_base_uri": "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+              "execution_role_arn": "arn:aws:iam::123456789012:role/burst-execution-role",
+              "task_role_arn": "arn:aws:iam::123456789012:role/burst-task-role",
+              "default_cpu": 2,
+              "default_memory_gb": 4,
+              "default_workers": 10,
+              "max_cost_per_job": null,
+              "cost_alert_threshold": null,
+              "backend": "fargate",
+              "spot": false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_cost_per_job, 0.0);
+        assert_eq!(cfg.cost_alert_threshold, 0.0);
+        assert_eq!(cfg.fargate_quota_vcpu, 0.0);
+    }
+
+    #[test]
+    fn parses_numbers_written_by_burst_core_setup() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+              "region": "us-east-1", "s3_bucket": "b", "ecs_cluster": "c",
+              "ecr_base_uri": "e", "execution_role_arn": "x", "task_role_arn": "t",
+              "max_cost_per_job": 5, "cost_alert_threshold": 2.5, "fargate_quota_vcpu": 0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_cost_per_job, 5.0);
+        assert_eq!(cfg.cost_alert_threshold, 2.5);
+    }
 }

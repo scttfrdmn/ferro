@@ -12,9 +12,15 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::ecs::{session_task_family, EcsCluster};
+use crate::cost::{
+    actual_cost_line, chunks_line, completed_line, cost_alert_line, cost_estimate_line,
+    estimate_cost, estimate_cost_per_hour, processing_line, quota_warning_lines, start_line,
+    submitted_line, SUBMITTING_LINE,
+};
+use crate::ecs::{session_task_family, Cluster, EcsCluster};
 use crate::errors::{FerroError, Result};
 use crate::image::{normalize_arch, verify_worker_image, EcrRegistry, WorkerImage};
+use crate::quota::{fargate_vcpu_quota, workers_within_quota};
 use crate::serialize::{deserialize_result, deserialize_task, serialize_task, ResultPayload};
 use crate::store::{ObjectStore, S3Store};
 use crate::watch::TaskWatcher;
@@ -86,6 +92,10 @@ pub struct Manifest {
     pub cost_actual: f64,
     pub cost_estimate_per_hour: f64,
     pub created_at: String,
+    /// RFC 3339, updated on every write.
+    pub updated_at: String,
+    /// Seconds since the workers were launched; 0 before.
+    pub elapsed_seconds: f64,
     pub chunk_count: usize,
     pub task_count: usize,
     pub workers_requested: usize,
@@ -129,6 +139,8 @@ pub struct RunOptions {
     pub backend: String,
     pub spot: bool,
     pub max_cost: f64,
+    /// Print the cost alert line when the hourly estimate exceeds this (0 = never).
+    pub cost_alert: f64,
     pub timeout_secs: u64,
     pub region: String,
     /// Full ECR image URI for the worker container.
@@ -171,6 +183,11 @@ impl RunOptions {
             } else {
                 cfg.max_cost_per_job
             },
+            cost_alert: if opts.cost_alert > 0.0 {
+                opts.cost_alert
+            } else {
+                cfg.cost_alert_threshold
+            },
             timeout_secs: opts.timeout_secs,
             region: if opts.region.is_empty() {
                 cfg.region.clone()
@@ -190,17 +207,27 @@ impl RunOptions {
 
 // ---------- Core orchestration ----------
 
-/// Runs a complete burst session end-to-end:
-/// 1. Cost check
-/// 2. Chunk items → serialize → upload to S3
-/// 3. Write manifest
-/// 4. Launch ECS Fargate tasks (one per chunk)
-/// 5. Poll S3 status files every 2 s until all tasks reach a terminal state,
-///    and every 15 s ask ECS whether unfinished tasks' workers are alive; a
-///    task whose worker stopped without a final status is marked `failed`
-/// 6. Download + flatten results; a task that failed as a whole contributes
-///    one error per item of its chunk
-/// 7. Fire-and-forget cleanup of `.task`, `.result`, `.status`, `.error` files
+/// Runs a complete burst session end-to-end, printing the contract's console
+/// lines along the way:
+///
+/// 1. Check the hourly cost estimate against `max_cost` ([`FerroError::CostLimit`]).
+/// 2. Read the Fargate vCPU quota: if it fits fewer workers than requested,
+///    warn and use that many; if it fits none, return [`FerroError::Quota`].
+/// 3. Resolve the worker image and check it is in ECR.
+/// 4. Write the manifest (`initializing`) and upload one `.task` per chunk.
+/// 5. Find the default VPC's network, register the task definition, write
+///    the manifest (`running`) and launch one ECS task per chunk, in waves
+///    that wait for each other if the quota limits them.
+/// 6. Poll S3 status files every 2 s, and every 15 s ask ECS whether
+///    unfinished tasks' workers are alive; a task whose worker stopped
+///    without a final status is marked `failed`.
+/// 7. Download + flatten results; a task that failed as a whole contributes
+///    one error per item of its chunk.
+/// 8. Write the manifest (`complete`, or `failed` after an error or timeout,
+///    with task counts and the actual cost), delete the `.task`, `.result`,
+///    `.status` and `.error` files and deregister the task definition. After
+///    an error or timeout the session's still-running ECS tasks are stopped
+///    first. The manifest is kept.
 pub async fn run_session(
     cfg: &Config,
     items_json: Vec<serde_json::Value>,
@@ -208,19 +235,21 @@ pub async fn run_session(
     opts: &RunOptions,
 ) -> Result<Vec<Option<serde_json::Value>>> {
     let session_id = generate_session_id();
+    let total_items = items_json.len();
     tracing::info!(
         session_id = %session_id,
         fn_name = %fn_name,
-        items = items_json.len(),
+        items = total_items,
         "ferro session starting"
     );
 
-    // Pre-flight cost check
+    // Pre-flight cost check, before anything touches AWS
     let cost_per_hour = estimate_cost_per_hour(opts.cpu, opts.memory_gb, opts.workers);
     if opts.max_cost > 0.0 && cost_per_hour > opts.max_cost {
         return Err(FerroError::CostLimit {
             limit: opts.max_cost,
             estimated: cost_per_hour,
+            partial_results: Vec::new(),
         });
     }
 
@@ -228,6 +257,29 @@ pub async fn run_session(
     let s3 = s3_client(&aws_cfg);
     let ecs_client = aws_sdk_ecs::Client::new(&aws_cfg);
     let ec2_client = aws_sdk_ec2::Client::new(&aws_cfg);
+
+    // Quota: fewer workers if the vCPU quota is short, an error if none fit
+    let (quota_name, quota_vcpu) = fargate_vcpu_quota(
+        &aws_sdk_servicequotas::Client::new(&aws_cfg),
+        opts.spot,
+        cfg.fargate_quota_vcpu,
+    )
+    .await;
+    let workers = workers_within_quota(opts.workers, opts.cpu, &quota_name, quota_vcpu)?;
+    if workers < opts.workers {
+        let cpu = f64::from(opts.cpu);
+        for line in quota_warning_lines(
+            opts.workers,
+            workers,
+            opts.workers as f64 * cpu,
+            workers as f64 * cpu,
+        ) {
+            println!("{line}");
+        }
+    }
+    if opts.cost_alert > 0.0 && cost_per_hour > opts.cost_alert {
+        println!("{}", cost_alert_line(opts.cost_alert));
+    }
 
     // Resolve the worker image and check it is in ECR before writing anything.
     let mut opts = opts.clone();
@@ -243,36 +295,40 @@ pub async fn run_session(
     };
     let opts = &opts;
 
+    println!("{}", start_line(workers));
+    println!("{}", cost_estimate_line(cost_per_hour));
+    println!("{}", processing_line(total_items, workers));
+
     // Chunk items
-    let chunks = chunk_items(items_json, opts.workers);
+    let chunks = chunk_items(items_json, workers);
     let n_chunks = chunks.len();
     let chunk_sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
-    tracing::info!(
-        chunks = n_chunks,
-        workers_requested = opts.workers,
-        "ferro chunked items"
-    );
+    println!("{}", chunks_line(n_chunks, total_items / n_chunks.max(1)));
 
-    // Upload task files concurrently
-    upload_tasks(&s3, &cfg.s3_bucket, &session_id, fn_name, chunks).await?;
-    tracing::info!("ferro tasks uploaded to S3");
+    let store = S3Store::new(s3.clone(), &cfg.s3_bucket);
+    let cluster = EcsCluster {
+        client: ecs_client.clone(),
+        cluster: cfg.ecs_cluster.clone(),
+    };
 
-    // Write initial manifest
-    let manifest = Manifest {
+    let now = Utc::now().to_rfc3339();
+    let mut manifest = Manifest {
         session_id: session_id.clone(),
         language: "rust".to_string(),
-        status: "running".to_string(),
+        status: "initializing".to_string(),
         tasks_total: n_chunks,
         tasks_complete: 0,
         tasks_failed: 0,
         workers_active: 0,
         cost_actual: 0.0,
         cost_estimate_per_hour: cost_per_hour,
-        created_at: Utc::now().to_rfc3339(),
+        created_at: now.clone(),
+        updated_at: now,
+        elapsed_seconds: 0.0,
         chunk_count: n_chunks,
         task_count: n_chunks,
         workers_requested: opts.workers,
-        workers_actual: n_chunks,
+        workers_actual: workers,
         cpu: opts.cpu,
         memory_gb: opts.memory_gb,
         backend: opts.backend.clone(),
@@ -281,52 +337,180 @@ pub async fn run_session(
         env_hash,
         library_version: LIBRARY_VERSION.to_string(),
     };
-    write_manifest(&s3, &cfg.s3_bucket, &manifest).await?;
+    write_manifest_to(&store, &manifest).await?;
 
-    // Launch ECS tasks
-    launch_workers(
-        &ecs_client,
-        &ec2_client,
-        cfg,
-        &session_id,
-        fn_name,
-        n_chunks,
-        opts,
-    )
-    .await?;
-    tracing::info!("ferro workers launched");
+    // From here on, every exit path updates the manifest and cleans up.
+    let mut task_def_arn: Option<String> = None;
+    let mut launched_at: Option<Instant> = None;
+    let mut watcher = TaskWatcher::new(&store, Some(&cluster), &session_id, n_chunks);
+    watcher.progress = true;
+    watcher.timeout_secs = opts.timeout_secs;
+    watcher.cost_estimate = cost_per_hour;
+    let deadline =
+        (opts.timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(opts.timeout_secs));
 
-    // Poll until all tasks reach terminal status; workers whose ECS task
-    // stopped without one are marked failed.
-    let deadline = if opts.timeout_secs > 0 {
-        Some(Instant::now() + Duration::from_secs(opts.timeout_secs))
-    } else {
-        None
-    };
-    let store = S3Store::new(s3.clone(), &cfg.s3_bucket);
-    let cluster = EcsCluster {
-        client: ecs_client.clone(),
-        cluster: cfg.ecs_cluster.clone(),
-    };
-    TaskWatcher::new(&store, Some(&cluster), &session_id, n_chunks)
-        .wait(0, n_chunks, deadline)
+    let outcome = async {
+        println!("{SUBMITTING_LINE}");
+        upload_tasks(&s3, &cfg.s3_bucket, &session_id, fn_name, chunks).await?;
+
+        let (subnets, sg) = default_network(&ec2_client).await?;
+        let arn = register_task_definition(&ecs_client, cfg, &session_id, opts).await?;
+        task_def_arn = Some(arn.clone());
+
+        manifest.status = "running".to_string();
+        manifest.updated_at = Utc::now().to_rfc3339();
+        let _ = write_manifest_to(&store, &manifest).await;
+
+        launched_at = Some(Instant::now());
+        let base = TaskLaunchCtx {
+            session_id: &session_id,
+            task_def_arn: &arn,
+            fn_name,
+            index: 0,
+            subnets: &subnets,
+            sg: &sg,
+        };
+        let ecs = &ecs_client;
+        let wave_size = compute_wave_size(quota_vcpu, opts.cpu, n_chunks);
+        launch_in_waves(&mut watcher, n_chunks, wave_size, deadline, |i| {
+            run_one_task(ecs, cfg, TaskLaunchCtx { index: i, ..base }, opts)
+        })
         .await?;
-    tracing::info!("ferro all tasks terminal");
+        println!("{}", submitted_line(n_chunks));
+        tracing::info!("ferro workers launched");
 
-    // Download results in order
-    let payloads = download_payloads(&store, &session_id, n_chunks, Some(&chunk_sizes)).await?;
+        // Poll until all tasks reach terminal status; workers whose ECS task
+        // stopped without one are marked failed.
+        watcher.wait(0, n_chunks, deadline).await?;
+        tracing::info!("ferro all tasks terminal");
 
-    // Fire-and-forget cleanup (manifest is kept)
-    {
-        let s3_clone = s3.clone();
-        let bucket_clone = cfg.s3_bucket.clone();
-        let sid_clone = session_id.clone();
-        tokio::spawn(async move {
-            cleanup_task_files(&s3_clone, &bucket_clone, &sid_clone, n_chunks).await;
-        });
+        download_payloads(&store, &session_id, n_chunks, Some(&chunk_sizes)).await
+    }
+    .await;
+
+    // Final manifest, console lines and cleanup
+    let elapsed = launched_at.map(|t| t.elapsed()).unwrap_or_default();
+    let cost_actual = estimate_cost(
+        opts.cpu,
+        opts.memory_gb,
+        workers,
+        elapsed.as_secs_f64() / 3600.0,
+    );
+    let (done, failed) = watcher.counts();
+    manifest.status = if outcome.is_ok() {
+        "complete"
+    } else {
+        "failed"
+    }
+    .to_string();
+    manifest.tasks_complete = done;
+    manifest.tasks_failed = failed;
+    manifest.cost_actual = cost_actual;
+    manifest.elapsed_seconds = elapsed.as_secs_f64();
+    manifest.updated_at = Utc::now().to_rfc3339();
+    if let Err(e) = write_manifest_to(&store, &manifest).await {
+        tracing::warn!(error = %e, "ferro: writing the final manifest failed");
+    }
+    if outcome.is_ok() {
+        println!();
+        println!("{}", completed_line(elapsed));
+        println!("{}", actual_cost_line(cost_actual));
+    }
+    finish_session(
+        &store,
+        &cluster,
+        &session_id,
+        n_chunks,
+        task_def_arn.as_deref(),
+        outcome.is_err(),
+    )
+    .await;
+
+    flatten_payloads(outcome?, opts.tolerant)
+}
+
+/// Launches tasks `0..task_count` with `launch`, `wave_size` at a time,
+/// waiting for each wave's tasks to finish (with `watcher`'s liveness checks)
+/// before launching the next.
+pub(crate) async fn launch_in_waves<S, C, F, Fut>(
+    watcher: &mut TaskWatcher<'_, S, C>,
+    task_count: usize,
+    wave_size: usize,
+    deadline: Option<Instant>,
+    mut launch: F,
+) -> Result<()>
+where
+    S: ObjectStore,
+    C: Cluster,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let wave_size = wave_size.max(1);
+    let mut launched = 0;
+    while launched < task_count {
+        let end = (launched + wave_size).min(task_count);
+        for i in launched..end {
+            launch(i).await?;
+        }
+        if end < task_count {
+            watcher.wait(launched, end, deadline).await?;
+        }
+        launched = end;
+    }
+    Ok(())
+}
+
+/// Cleans up after a session: if `stop_workers` (the session failed or
+/// timed out), stops its ECS tasks that are still running; then deletes its
+/// task files and deregisters its task definition. Best effort: failures are
+/// logged. The manifest is kept.
+pub(crate) async fn finish_session<S: ObjectStore, C: Cluster>(
+    store: &S,
+    cluster: &C,
+    session_id: &str,
+    task_count: usize,
+    task_def_arn: Option<&str>,
+    stop_workers: bool,
+) {
+    if stop_workers && task_def_arn.is_some() {
+        match cluster.list_session_tasks(session_id).await {
+            Ok(tasks) => {
+                for t in tasks.iter().filter(|t| t.last_status != "STOPPED") {
+                    if let Err(e) = cluster
+                        .stop_task(&t.task_arn, "ferro: session failed or timed out")
+                        .await
+                    {
+                        tracing::warn!(task = %t.task_arn, error = %e, "ferro cleanup: stopping task failed");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "ferro cleanup: cannot list the session's tasks to stop them");
+            }
+        }
     }
 
-    flatten_payloads(payloads, opts.tolerant)
+    let keys: Vec<String> = (0..task_count)
+        .flat_map(|i| {
+            let tid = task_id(i);
+            [
+                s3_task_key(session_id, &tid),
+                s3_result_key(session_id, &tid),
+                s3_status_key(session_id, &tid),
+                s3_error_key(session_id, &tid),
+            ]
+        })
+        .collect();
+    if let Err(e) = store.delete_all(&keys).await {
+        tracing::warn!(error = %e, "ferro cleanup: deleting task files failed");
+    }
+
+    if let Some(arn) = task_def_arn {
+        if let Err(e) = cluster.deregister_task_definition(arn).await {
+            tracing::warn!(error = %e, "ferro cleanup: deregistering the task definition failed");
+        }
+    }
+    tracing::debug!(session_id = %session_id, "ferro cleanup complete");
 }
 
 /// Flattens the chunks' result payloads into input order. Returns
@@ -454,6 +638,18 @@ pub async fn upload_tasks(
     Ok(())
 }
 
+pub(crate) async fn write_manifest_to<S: ObjectStore>(
+    store: &S,
+    manifest: &Manifest,
+) -> Result<()> {
+    let key = s3_manifest_key(&manifest.session_id);
+    let data = serde_json::to_vec(manifest)?;
+    store
+        .put(&key, data)
+        .await
+        .map_err(|e| FerroError::Aws(format!("writing manifest: {e}")))
+}
+
 pub async fn write_manifest(s3: &S3Client, bucket: &str, manifest: &Manifest) -> Result<()> {
     let key = s3_manifest_key(&manifest.session_id);
     let data = serde_json::to_vec(manifest)?;
@@ -469,15 +665,13 @@ pub async fn write_manifest(s3: &S3Client, bucket: &str, manifest: &Manifest) ->
 
 // ---------- ECS launch ----------
 
-async fn launch_workers(
+/// Registers the session's task definition and returns its ARN.
+async fn register_task_definition(
     ecs: &aws_sdk_ecs::Client,
-    ec2: &aws_sdk_ec2::Client,
     cfg: &Config,
     session_id: &str,
-    fn_name: &str,
-    task_count: usize,
     opts: &RunOptions,
-) -> Result<()> {
+) -> Result<String> {
     let family = session_task_family(session_id);
     let cpu_str = format!("{}", opts.cpu * 1024);
     let memory_str = format!("{}", opts.memory_gb * 1024);
@@ -522,40 +716,16 @@ async fn launch_workers(
         .and_then(|td| td.task_definition_arn())
         .ok_or_else(|| FerroError::Aws("no task definition ARN returned".to_string()))?
         .to_string();
-
     tracing::debug!(task_def_arn = %task_def_arn, "registered ECS task definition");
+    Ok(task_def_arn)
+}
 
-    // Determine wave size from vCPU quota
-    let wave_size = compute_wave_size(cfg.fargate_quota_vcpu, opts.cpu, task_count);
-
-    // Discover default VPC networking
+/// Returns the default VPC's subnets and its `default` security group.
+async fn default_network(ec2: &aws_sdk_ec2::Client) -> Result<(Vec<String>, String)> {
     let vpc_id = get_default_vpc_id(ec2).await?;
     let subnets = get_vpc_subnets(ec2, &vpc_id).await?;
     let sg = get_default_security_group(ec2, &vpc_id).await?;
-
-    let mut launched = 0;
-    while launched < task_count {
-        let end = (launched + wave_size).min(task_count);
-        for i in launched..end {
-            run_one_task(
-                ecs,
-                cfg,
-                &TaskLaunchCtx {
-                    session_id,
-                    task_def_arn: &task_def_arn,
-                    fn_name,
-                    index: i,
-                    subnets: &subnets,
-                    sg: &sg,
-                },
-                opts,
-            )
-            .await?;
-        }
-        launched = end;
-    }
-
-    Ok(())
+    Ok((subnets, sg))
 }
 
 /// The environment baked into the session's task definition. Each task adds
@@ -596,6 +766,7 @@ fn compute_wave_size(quota_vcpu: f64, cpu_per_task: u32, task_count: usize) -> u
     task_count
 }
 
+#[derive(Clone, Copy)]
 struct TaskLaunchCtx<'a> {
     session_id: &'a str,
     task_def_arn: &'a str,
@@ -608,7 +779,7 @@ struct TaskLaunchCtx<'a> {
 async fn run_one_task(
     ecs: &aws_sdk_ecs::Client,
     cfg: &Config,
-    ctx: &TaskLaunchCtx<'_>,
+    ctx: TaskLaunchCtx<'_>,
     opts: &RunOptions,
 ) -> Result<()> {
     let task_def_arn = ctx.task_def_arn;
@@ -797,9 +968,15 @@ pub async fn poll_results(
     deadline: Option<Instant>,
 ) -> Result<()> {
     let store = S3Store::new(s3.clone(), bucket);
-    TaskWatcher::<_, EcsCluster>::new(&store, None, session_id, task_count)
-        .wait(0, task_count, deadline)
-        .await
+    let mut watcher = TaskWatcher::<_, EcsCluster>::new(&store, None, session_id, task_count);
+    watcher.timeout_secs = deadline
+        .map(|d| {
+            d.saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                .round() as u64
+        })
+        .unwrap_or(0);
+    watcher.wait(0, task_count, deadline).await
 }
 
 // ---------- Result download ----------
@@ -915,34 +1092,6 @@ pub(crate) fn failed_task_payload(n: usize, msg: &str) -> ResultPayload {
         results: vec![None; n],
         errors: vec![Some(msg.to_string()); n],
     }
-}
-
-// ---------- Cleanup ----------
-
-async fn cleanup_task_files(s3: &S3Client, bucket: &str, session_id: &str, task_count: usize) {
-    for i in 0..task_count {
-        let tid = task_id(i);
-        for key in [
-            s3_task_key(session_id, &tid),
-            s3_result_key(session_id, &tid),
-            s3_status_key(session_id, &tid),
-            s3_error_key(session_id, &tid),
-        ] {
-            if let Err(e) = s3.delete_object().bucket(bucket).key(&key).send().await {
-                tracing::warn!(key = %key, error = %e, "cleanup: delete failed");
-            }
-        }
-    }
-    tracing::debug!(session_id = %session_id, "ferro cleanup complete");
-}
-
-// ---------- Cost estimation ----------
-
-/// Rough Fargate cost estimate (us-west-2 on-demand rates).
-fn estimate_cost_per_hour(cpu: u32, memory_gb: u32, workers: usize) -> f64 {
-    // $0.04048/vCPU/hr + $0.004445/GB/hr (approximate)
-    let per_worker = (cpu as f64) * 0.04048 + (memory_gb as f64) * 0.004445;
-    per_worker * (workers as f64)
 }
 
 #[cfg(test)]
@@ -1232,6 +1381,165 @@ mod tests {
         assert_eq!(opts["awslogs-group"], "/burst/workers");
         assert_eq!(opts["awslogs-stream-prefix"], "burst");
         assert_eq!(opts["awslogs-region"], "us-west-2");
+    }
+
+    #[tokio::test]
+    async fn waves_wait_for_the_previous_wave() {
+        let store = MemStore::new();
+        let mut w = fast_watcher(&store, None, 5);
+        let launched =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, Vec<String>)>::new()));
+        let log = launched.clone();
+        let st = store.clone();
+        launch_in_waves(&mut w, 5, 2, None, move |i| {
+            // Record what had finished when task i was launched, then let
+            // the "worker" finish at once.
+            let finished: Vec<String> = (0..5)
+                .filter(|j| st.text(&s3_status_key(SID, &task_id(*j))).is_some())
+                .map(task_id)
+                .collect();
+            log.lock().unwrap().push((i, finished));
+            st.insert(&s3_status_key(SID, &task_id(i)), "done");
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+
+        let launched = launched.lock().unwrap();
+        let order: Vec<usize> = launched.iter().map(|(i, _)| *i).collect();
+        assert_eq!(order, vec![0, 1, 2, 3, 4]);
+        // Task 2 (second wave) was launched only after tasks 0 and 1 were done,
+        // and task 4 only after 2 and 3.
+        assert!(launched[2].1.contains(&task_id(0)) && launched[2].1.contains(&task_id(1)));
+        assert!(launched[4].1.contains(&task_id(3)));
+    }
+
+    #[tokio::test]
+    async fn wave_launch_error_stops_launching() {
+        let store = MemStore::new();
+        let mut w = fast_watcher(&store, None, 3);
+        let err = launch_in_waves(&mut w, 3, 3, None, |i| async move {
+            if i == 1 {
+                Err(FerroError::Aws("RunTask for task-0001: capacity".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("task-0001"), "{err}");
+    }
+
+    fn running(tid: &str, arn: &str) -> EcsTask {
+        EcsTask {
+            task_arn: arn.into(),
+            burst_task_id: tid.into(),
+            last_status: "RUNNING".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_session_deletes_task_files_and_deregisters() {
+        let store = MemStore::new();
+        store.insert(&s3_manifest_key(SID), "{}");
+        for i in 0..2 {
+            let tid = task_id(i);
+            for key in [
+                s3_task_key(SID, &tid),
+                s3_result_key(SID, &tid),
+                s3_status_key(SID, &tid),
+            ] {
+                store.insert(&key, "x");
+            }
+        }
+        store.insert(&s3_error_key(SID, &task_id(1)), "boom");
+        let cluster = FakeCluster::new();
+        cluster.set_tasks(vec![running(&task_id(0), "arn:task/0")]);
+
+        finish_session(&store, &cluster, SID, 2, Some("arn:td/burst-x:1"), false).await;
+
+        assert_eq!(store.keys(), vec![s3_manifest_key(SID)]);
+        assert_eq!(
+            *cluster.deregistered.lock().unwrap(),
+            vec!["arn:td/burst-x:1"]
+        );
+        // A successful session does not stop anything.
+        assert!(cluster.stopped.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_session_stops_running_workers_first() {
+        let store = MemStore::new();
+        store.insert(&s3_task_key(SID, &task_id(0)), "x");
+        let cluster = FakeCluster::new();
+        cluster.set_tasks(vec![
+            running(&task_id(0), "arn:task/0"),
+            EcsTask {
+                last_status: "STOPPED".into(),
+                ..running(&task_id(1), "arn:task/1")
+            },
+        ]);
+
+        finish_session(&store, &cluster, SID, 2, Some("arn:td/burst-x:1"), true).await;
+
+        assert_eq!(*cluster.stopped.lock().unwrap(), vec!["arn:task/0"]);
+        assert_eq!(
+            *cluster.deregistered.lock().unwrap(),
+            vec!["arn:td/burst-x:1"]
+        );
+        assert!(store.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failure_before_registering_only_deletes_files() {
+        let store = MemStore::new();
+        store.insert(&s3_task_key(SID, &task_id(0)), "x");
+        let cluster = FakeCluster::new();
+        cluster.set_tasks(vec![running(&task_id(0), "arn:task/other")]);
+        finish_session(&store, &cluster, SID, 1, None, true).await;
+        assert!(store.keys().is_empty());
+        assert!(cluster.stopped.lock().unwrap().is_empty());
+        assert!(cluster.deregistered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manifest_round_trips_with_lifecycle_fields() {
+        let store = MemStore::new();
+        let m = Manifest {
+            session_id: SID.into(),
+            language: "rust".into(),
+            status: "complete".into(),
+            tasks_total: 2,
+            tasks_complete: 1,
+            tasks_failed: 1,
+            workers_active: 0,
+            cost_actual: 0.01,
+            cost_estimate_per_hour: 0.5,
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+            updated_at: "2026-01-01T00:01:00+00:00".into(),
+            elapsed_seconds: 60.0,
+            chunk_count: 2,
+            task_count: 2,
+            workers_requested: 2,
+            workers_actual: 2,
+            cpu: 1,
+            memory_gb: 2,
+            backend: "fargate".into(),
+            spot: false,
+            region: "us-east-1".into(),
+            env_hash: "abc".into(),
+            library_version: LIBRARY_VERSION.into(),
+        };
+        write_manifest_to(&store, &m).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&store.text(&s3_manifest_key(SID)).unwrap()).unwrap();
+        assert_eq!(v["status"], "complete");
+        assert_eq!(v["updated_at"], "2026-01-01T00:01:00+00:00");
+        assert_eq!(v["elapsed_seconds"], 60.0);
+        assert_eq!(v["tasks_complete"], 1);
+        assert_eq!(v["tasks_failed"], 1);
+        assert_eq!(v["cost_actual"], 0.01);
     }
 
     #[tokio::test]
