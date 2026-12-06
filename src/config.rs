@@ -83,11 +83,7 @@ pub fn load_config() -> Result<Config> {
         ))
     })?;
     let cfg: Config = serde_json::from_str(&data).map_err(|e| {
-        FerroError::Config(format!(
-            "invalid config JSON in {}: {}",
-            path.display(),
-            e
-        ))
+        FerroError::Config(format!("invalid config JSON in {}: {}", path.display(), e))
     })?;
     Ok(cfg)
 }
@@ -97,8 +93,7 @@ fn config_path() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("BURST_CONFIG_PATH") {
         return Ok(PathBuf::from(p));
     }
-    let home = dirs::home_dir().ok_or_else(|| {
-        FerroError::Config("cannot determine home directory".to_string())
-    })?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| FerroError::Config("cannot determine home directory".to_string()))?;
     Ok(home.join(".burst").join("config.json"))
 }
