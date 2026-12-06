@@ -45,10 +45,13 @@
 //! ```
 
 pub mod config;
+mod ecs;
 pub mod errors;
 pub mod registry;
 pub mod serialize;
 pub mod session;
+mod store;
+mod watch;
 pub mod worker;
 
 pub use config::{load_config, Config};
