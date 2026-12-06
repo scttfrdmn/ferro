@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::ecs::{session_task_family, EcsCluster};
 use crate::errors::{FerroError, Result};
+use crate::image::{normalize_arch, verify_worker_image, EcrRegistry, WorkerImage};
 use crate::serialize::{deserialize_result, deserialize_task, serialize_task, ResultPayload};
 use crate::store::{ObjectStore, S3Store};
 use crate::watch::TaskWatcher;
@@ -132,7 +133,8 @@ pub struct RunOptions {
     pub region: String,
     /// Full ECR image URI for the worker container.
     pub image_uri: String,
-    /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for Intel/AMD.
+    /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for
+    /// Intel/AMD; `"amd64"` and `"aarch64"` are accepted too.
     pub arch: String,
     /// If true, return `Ok` with `None` entries for failed items instead of
     /// returning `Err(FerroError::Partial)`.
@@ -231,6 +233,20 @@ pub async fn run_session(
     let ecs_client = aws_sdk_ecs::Client::new(&aws_cfg);
     let ec2_client = aws_sdk_ec2::Client::new(&aws_cfg);
 
+    // Resolve the worker image and check it is in ECR before writing anything.
+    let mut opts = opts.clone();
+    opts.arch = normalize_arch(&opts.arch)?.to_string();
+    let env_hash = if opts.image_uri.is_empty() {
+        let img = WorkerImage::current(&opts.arch)?;
+        verify_worker_image(&EcrRegistry::new(&aws_cfg, &cfg.ecr_base_uri), &img).await?;
+        opts.image_uri = img.uri(&cfg.ecr_base_uri);
+        img.env_hash
+    } else {
+        // A caller-built image: the running binary's hash does not describe it.
+        String::new()
+    };
+    let opts = &opts;
+
     // Chunk items
     let chunks = chunk_items(items_json, opts.workers);
     let n_chunks = chunks.len();
@@ -266,7 +282,7 @@ pub async fn run_session(
         backend: opts.backend.clone(),
         spot: opts.spot,
         region: opts.region.clone(),
-        env_hash: String::new(),
+        env_hash,
         library_version: LIBRARY_VERSION.to_string(),
     };
     write_manifest(&s3, &cfg.s3_bucket, &manifest).await?;
