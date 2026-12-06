@@ -165,7 +165,7 @@ impl RunOptions {
             } else {
                 opts.backend.clone()
             },
-            spot: opts.spot || cfg.spot,
+            spot: opts.spot.unwrap_or(cfg.spot),
             max_cost: if opts.max_cost > 0.0 {
                 opts.max_cost
             } else {
@@ -225,11 +225,7 @@ pub async fn run_session(
     }
 
     let aws_cfg = build_aws_config(&opts.region).await;
-    let s3 = S3Client::from_conf(
-        aws_sdk_s3::config::Builder::from(&aws_cfg)
-            .force_path_style(true)
-            .build(),
-    );
+    let s3 = s3_client(&aws_cfg);
     let ecs_client = aws_sdk_ecs::Client::new(&aws_cfg);
     let ec2_client = aws_sdk_ec2::Client::new(&aws_cfg);
 
@@ -394,15 +390,26 @@ pub(crate) fn flatten_payloads(
 
 // ---------- AWS config helper ----------
 
+/// Loads the AWS SDK config for `region`. The region is set explicitly, so
+/// `MapOptions::region`, the config file's `region` and a worker's
+/// `BURST_REGION` win over `AWS_REGION`, `AWS_DEFAULT_REGION` and the
+/// profile. Credentials still come from the SDK's default chain.
 pub async fn build_aws_config(region: &str) -> aws_config::SdkConfig {
-    let region_owned = region.to_owned();
     aws_config::defaults(BehaviorVersion::latest())
-        .region(
-            aws_config::meta::region::RegionProviderChain::default_provider()
-                .or_else(aws_sdk_s3::config::Region::new(region_owned)),
-        )
+        .region(aws_config::Region::new(region.to_owned()))
         .load()
         .await
+}
+
+/// Builds the S3 client sessions and workers use, with path-style
+/// addressing, so caller and worker address the bucket the same way,
+/// including against S3-compatible endpoints (`AWS_ENDPOINT_URL`).
+pub(crate) fn s3_client(aws_cfg: &aws_config::SdkConfig) -> S3Client {
+    S3Client::from_conf(
+        aws_sdk_s3::config::Builder::from(aws_cfg)
+            .force_path_style(true)
+            .build(),
+    )
 }
 
 // ---------- S3 helpers ----------
@@ -475,34 +482,8 @@ async fn launch_workers(
     let cpu_str = format!("{}", opts.cpu * 1024);
     let memory_str = format!("{}", opts.memory_gb * 1024);
 
-    // Static environment baked into the task definition
-    let static_env = vec![
-        KeyValuePair::builder()
-            .name("BURST_SESSION_ID")
-            .value(session_id)
-            .build(),
-        KeyValuePair::builder()
-            .name("BURST_S3_BUCKET")
-            .value(&cfg.s3_bucket)
-            .build(),
-        KeyValuePair::builder()
-            .name("BURST_REGION")
-            .value(&opts.region)
-            .build(),
-        KeyValuePair::builder()
-            .name("BURST_WORKER")
-            .value("1")
-            .build(),
-    ];
-
-    let log_config = LogConfiguration::builder()
-        .log_driver(LogDriver::Awslogs)
-        .options("awslogs-group", "/burst/workers")
-        .options("awslogs-region", &opts.region)
-        .options("awslogs-stream-prefix", "worker")
-        .options("awslogs-create-group", "true")
-        .build()
-        .map_err(|e| FerroError::Aws(format!("building log configuration: {e}")))?;
+    let static_env = worker_environment(session_id, &cfg.s3_bucket, &opts.region);
+    let log_config = worker_log_configuration(&opts.region)?;
 
     let container_def = ContainerDefinition::builder()
         .name("worker")
@@ -548,8 +529,9 @@ async fn launch_workers(
     let wave_size = compute_wave_size(cfg.fargate_quota_vcpu, opts.cpu, task_count);
 
     // Discover default VPC networking
-    let subnets = get_default_vpc_subnets(ec2).await?;
-    let sg = get_default_security_group(ec2).await?;
+    let vpc_id = get_default_vpc_id(ec2).await?;
+    let subnets = get_vpc_subnets(ec2, &vpc_id).await?;
+    let sg = get_default_security_group(ec2, &vpc_id).await?;
 
     let mut launched = 0;
     while launched < task_count {
@@ -574,6 +556,34 @@ async fn launch_workers(
     }
 
     Ok(())
+}
+
+/// The environment baked into the session's task definition. Each task adds
+/// `BURST_TASK_ID` and `BURST_FUNCTION_NAME` as container overrides.
+fn worker_environment(session_id: &str, bucket: &str, region: &str) -> Vec<KeyValuePair> {
+    [
+        ("BURST_SESSION_ID", session_id),
+        ("BURST_S3_BUCKET", bucket),
+        ("BURST_REGION", region),
+        ("BURST_LANG", "rust"),
+        ("BURST_WORKER", "1"),
+    ]
+    .into_iter()
+    .map(|(name, value)| KeyValuePair::builder().name(name).value(value).build())
+    .collect()
+}
+
+/// Worker logs go to `/burst/workers` with stream prefix `burst`, as for
+/// every burst library, so streams are `burst/worker/{ecs-task-id}`.
+fn worker_log_configuration(region: &str) -> Result<LogConfiguration> {
+    LogConfiguration::builder()
+        .log_driver(LogDriver::Awslogs)
+        .options("awslogs-group", "/burst/workers")
+        .options("awslogs-region", region)
+        .options("awslogs-stream-prefix", "burst")
+        .options("awslogs-create-group", "true")
+        .build()
+        .map_err(|e| FerroError::Aws(format!("building log configuration: {e}")))
 }
 
 fn compute_wave_size(quota_vcpu: f64, cpu_per_task: u32, task_count: usize) -> usize {
@@ -680,7 +690,7 @@ async fn run_one_task(
 
 // ---------- VPC helpers ----------
 
-async fn get_default_vpc_subnets(ec2: &aws_sdk_ec2::Client) -> Result<Vec<String>> {
+async fn get_default_vpc_id(ec2: &aws_sdk_ec2::Client) -> Result<String> {
     let vpcs = ec2
         .describe_vpcs()
         .filters(
@@ -703,13 +713,16 @@ async fn get_default_vpc_subnets(ec2: &aws_sdk_ec2::Client) -> Result<Vec<String
             remediation: "create a default VPC with `aws ec2 create-default-vpc`".to_string(),
         })?
         .to_string();
+    Ok(vpc_id)
+}
 
+async fn get_vpc_subnets(ec2: &aws_sdk_ec2::Client, vpc_id: &str) -> Result<Vec<String>> {
     let subnets_out = ec2
         .describe_subnets()
         .filters(
             aws_sdk_ec2::types::Filter::builder()
                 .name("vpc-id")
-                .values(&vpc_id)
+                .values(vpc_id)
                 .build(),
         )
         .send()
@@ -733,15 +746,25 @@ async fn get_default_vpc_subnets(ec2: &aws_sdk_ec2::Client) -> Result<Vec<String
     Ok(ids)
 }
 
-async fn get_default_security_group(ec2: &aws_sdk_ec2::Client) -> Result<String> {
+/// The filters for the `default` security group of the VPC `vpc_id`. Every
+/// VPC has a group named `default`, so the name alone can match another VPC's.
+fn default_security_group_filters(vpc_id: &str) -> Vec<aws_sdk_ec2::types::Filter> {
+    vec![
+        aws_sdk_ec2::types::Filter::builder()
+            .name("vpc-id")
+            .values(vpc_id)
+            .build(),
+        aws_sdk_ec2::types::Filter::builder()
+            .name("group-name")
+            .values("default")
+            .build(),
+    ]
+}
+
+async fn get_default_security_group(ec2: &aws_sdk_ec2::Client, vpc_id: &str) -> Result<String> {
     let out = ec2
         .describe_security_groups()
-        .filters(
-            aws_sdk_ec2::types::Filter::builder()
-                .name("group-name")
-                .values("default")
-                .build(),
-        )
+        .set_filters(Some(default_security_group_filters(vpc_id)))
         .send()
         .await
         .map_err(|e| FerroError::Aws(format!("describing security groups: {e}")))?;
@@ -752,8 +775,8 @@ async fn get_default_security_group(ec2: &aws_sdk_ec2::Client) -> Result<String>
         .map(|s| s.to_string())
         .ok_or_else(|| FerroError::Setup {
             step: "find default security group".to_string(),
-            cause: "no default security group found".to_string(),
-            remediation: "create a default security group or specify one manually".to_string(),
+            cause: format!("no default security group found in VPC {vpc_id}"),
+            remediation: "ensure the default VPC has a default security group".to_string(),
         })
 }
 
@@ -1122,6 +1145,93 @@ mod tests {
             Some(crate::worker::EMPTY_ERROR_MESSAGE)
         );
         assert_eq!((failed, succeeded), (1, 2));
+    }
+
+    fn test_config(spot: bool) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "region": "us-east-1",
+            "s3_bucket": "b",
+            "ecs_cluster": "burst-cluster",
+            "ecr_base_uri": "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+            "execution_role_arn": "arn:aws:iam::123456789012:role/burst-execution-role",
+            "task_role_arn": "arn:aws:iam::123456789012:role/burst-task-role",
+            "spot": spot
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn spot_option_overrides_config_both_ways() {
+        let on = test_config(true);
+        let off = test_config(false);
+        let opts = |o: crate::MapOptions, c: &Config| RunOptions::from_map_options(&o, c).spot;
+        assert!(!opts(crate::MapOptions::new().spot(false), &on));
+        assert!(opts(crate::MapOptions::new().spot(true), &off));
+        assert!(opts(crate::MapOptions::new(), &on));
+        assert!(!opts(crate::MapOptions::new(), &off));
+    }
+
+    #[tokio::test]
+    async fn explicit_region_wins_over_the_sdk_region_chain() {
+        std::env::set_var("AWS_REGION", "eu-west-1");
+        let cfg = build_aws_config("us-east-2").await;
+        std::env::remove_var("AWS_REGION");
+        assert_eq!(cfg.region().map(|r| r.as_ref()), Some("us-east-2"));
+        let s3 = s3_client(&cfg);
+        assert_eq!(s3.config().region().map(|r| r.as_ref()), Some("us-east-2"));
+    }
+
+    #[test]
+    fn security_group_is_looked_up_in_the_default_vpc() {
+        let filters = default_security_group_filters("vpc-0abc");
+        let pairs: Vec<(&str, Vec<&str>)> = filters
+            .iter()
+            .map(|f| {
+                (
+                    f.name().unwrap(),
+                    f.values().iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("vpc-id", vec!["vpc-0abc"]),
+                ("group-name", vec!["default"])
+            ]
+        );
+    }
+
+    #[test]
+    fn task_definition_environment_and_logs_follow_the_contract() {
+        let env: Vec<(String, String)> = worker_environment(SID, "my-bucket", "us-west-2")
+            .iter()
+            .map(|kv| {
+                (
+                    kv.name().unwrap().to_string(),
+                    kv.value().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let want = [
+            ("BURST_SESSION_ID", SID),
+            ("BURST_S3_BUCKET", "my-bucket"),
+            ("BURST_REGION", "us-west-2"),
+            ("BURST_LANG", "rust"),
+            ("BURST_WORKER", "1"),
+        ];
+        assert_eq!(
+            env,
+            want.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        );
+
+        let logs = worker_log_configuration("us-west-2").unwrap();
+        let opts = logs.options().unwrap();
+        assert_eq!(opts["awslogs-group"], "/burst/workers");
+        assert_eq!(opts["awslogs-stream-prefix"], "burst");
+        assert_eq!(opts["awslogs-region"], "us-west-2");
     }
 
     #[tokio::test]

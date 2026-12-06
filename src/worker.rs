@@ -1,12 +1,11 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use aws_config::BehaviorVersion;
-use aws_sdk_s3::Client as S3Client;
-
 use crate::errors::{FerroError, Result};
 use crate::registry::call_registered;
 use crate::serialize::{deserialize_task, serialize_result};
-use crate::session::{s3_error_key, s3_result_key, s3_status_key, s3_task_key};
+use crate::session::{
+    build_aws_config, s3_client, s3_error_key, s3_result_key, s3_status_key, s3_task_key,
+};
 use crate::store::{ObjectStore, S3Store};
 
 /// Returns `true` if the binary is running in worker mode.
@@ -76,14 +75,9 @@ async fn worker_main() -> Result<()> {
         "ferro worker starting"
     );
 
-    let aws_cfg = aws_config::defaults(BehaviorVersion::latest())
-        .region(
-            aws_config::meta::region::RegionProviderChain::default_provider()
-                .or_else(aws_sdk_s3::config::Region::new(region.clone())),
-        )
-        .load()
-        .await;
-    let store = S3Store::new(S3Client::new(&aws_cfg), bucket);
+    // BURST_REGION is the session's region; it wins over the SDK's chain.
+    let aws_cfg = build_aws_config(&region).await;
+    let store = S3Store::new(s3_client(&aws_cfg), bucket);
     run_task(&store, &session_id, &task_id, &fn_name).await
 }
 

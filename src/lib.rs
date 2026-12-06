@@ -84,8 +84,9 @@ pub struct MapOptions {
     pub(crate) memory_gb: u32,
     /// Compute backend: `"fargate"` (default) or `"ec2"`.
     pub(crate) backend: String,
-    /// Use Fargate Spot for lower cost (with possible interruption).
-    pub(crate) spot: bool,
+    /// Use Fargate Spot for lower cost (with possible interruption). `None`
+    /// uses the config file's `spot`.
+    pub(crate) spot: Option<bool>,
     /// Maximum cost ceiling in USD/hr. Returns [`FerroError::CostLimit`] if exceeded.
     pub(crate) max_cost: f64,
     /// Timeout in seconds. Returns [`FerroError::Timeout`] if exceeded.
@@ -118,7 +119,7 @@ impl MapOptions {
             cpu: 0,
             memory_gb: 0,
             backend: String::new(),
-            spot: false,
+            spot: None,
             max_cost: 0.0,
             timeout_secs: 0,
             region: String::new(),
@@ -156,10 +157,10 @@ impl MapOptions {
         self
     }
 
-    /// Enables or disables Fargate Spot.
+    /// Enables or disables Fargate Spot, overriding the config file's `spot`.
     #[must_use]
     pub fn spot(mut self, spot: bool) -> Self {
-        self.spot = spot;
+        self.spot = Some(spot);
         self
     }
 
