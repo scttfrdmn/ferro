@@ -165,14 +165,21 @@ async fn process_task<S: ObjectStore>(
     Ok(status)
 }
 
+/// The error recorded for an item whose function returned `Err` with an
+/// empty message. In the result payload an item failed if and only if its
+/// error string is non-empty, so an empty one would read as a success.
+pub(crate) const EMPTY_ERROR_MESSAGE: &str = "error with empty message";
+
 /// Calls the registered function on one item. A panic becomes the item's
 /// error, `panic: <message>`; the panic hook has already printed it with its
-/// location to stderr (CloudWatch Logs on ECS).
+/// location to stderr (CloudWatch Logs on ECS). An empty error message
+/// becomes [`EMPTY_ERROR_MESSAGE`].
 fn call_item(
     fn_name: &str,
     item: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, String> {
     match catch_unwind(AssertUnwindSafe(|| call_registered(fn_name, item))) {
+        Ok(Err(e)) if e.is_empty() => Err(EMPTY_ERROR_MESSAGE.to_string()),
         Ok(result) => result,
         Err(payload) => Err(format!("panic: {}", panic_message(payload.as_ref()))),
     }

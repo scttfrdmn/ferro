@@ -335,6 +335,10 @@ pub async fn run_session(
 
 /// Flattens the chunks' result payloads into input order. Returns
 /// [`FerroError::Partial`] if any item failed, unless `tolerant`.
+///
+/// An item failed if and only if its error string is non-empty (aji's rule).
+/// A successful item's entry is `Some`, even when its value is JSON `null`
+/// (a function returning `()` or `None`); a failed item's is `None`.
 pub(crate) fn flatten_payloads(
     payloads: Vec<ResultPayload>,
     tolerant: bool,
@@ -345,16 +349,20 @@ pub(crate) fn flatten_payloads(
     let mut succeeded = 0usize;
 
     for payload in payloads {
-        for (val, err) in payload.results.into_iter().zip(payload.errors) {
-            let has_err = err.as_deref().is_some_and(|e| !e.is_empty());
-            if has_err {
-                failed += 1;
-                all_results.push(None);
-            } else {
-                succeeded += 1;
-                all_results.push(val);
+        let mut errors = payload.errors.into_iter();
+        for val in payload.results {
+            match errors.next().flatten().filter(|e| !e.is_empty()) {
+                Some(err) => {
+                    failed += 1;
+                    all_results.push(None);
+                    all_errors.push(Some(err));
+                }
+                None => {
+                    succeeded += 1;
+                    all_results.push(Some(val.unwrap_or(serde_json::Value::Null)));
+                    all_errors.push(None);
+                }
             }
-            all_errors.push(err);
         }
     }
 
@@ -1054,6 +1062,66 @@ mod tests {
             "ECS task stopped: OutOfMemoryError: Container killed due to memory usage (exit 137)";
         assert_eq!(errors[1].as_deref(), Some(want));
         assert_eq!(errors[2].as_deref(), Some(want));
+    }
+
+    #[test]
+    fn flatten_counts_only_non_empty_errors_as_failures() {
+        let payloads = vec![ResultPayload {
+            // A null result with no error is a successful null (e.g. `()`).
+            results: vec![None, Some(serde_json::json!(2)), None, None],
+            errors: vec![None, Some(String::new()), Some("bad".into()), None],
+        }];
+        let (results, errors, failed, succeeded) = partial(flatten_payloads(payloads, false));
+        assert_eq!(
+            results,
+            vec![
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!(2)),
+                None,
+                Some(serde_json::Value::Null)
+            ]
+        );
+        assert_eq!(errors, vec![None, None, Some("bad".to_string()), None]);
+        assert_eq!((failed, succeeded), (1, 3));
+    }
+
+    #[test]
+    fn flatten_without_failures_keeps_null_outputs() {
+        let payloads = vec![ResultPayload {
+            results: vec![None, Some(serde_json::json!(1))],
+            errors: vec![None, None],
+        }];
+        assert_eq!(
+            flatten_payloads(payloads, false).unwrap(),
+            vec![Some(serde_json::Value::Null), Some(serde_json::json!(1))]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_error_from_the_function_is_a_failure_end_to_end() {
+        crate::registry::register("session_test_empty_err", |x: i64| {
+            if x == 2 {
+                Err(String::new())
+            } else {
+                Ok(x)
+            }
+        });
+        let store = MemStore::new();
+        put_task(&store, 0, "session_test_empty_err", &[1, 2, 3]);
+        run_task(&store, SID, &task_id(0), "session_test_empty_err")
+            .await
+            .unwrap();
+        let payloads = download_payloads(&store, SID, 1, Some(&[3])).await.unwrap();
+        let (results, errors, failed, succeeded) = partial(flatten_payloads(payloads, false));
+        assert_eq!(
+            results,
+            vec![Some(serde_json::json!(1)), None, Some(serde_json::json!(3))]
+        );
+        assert_eq!(
+            errors[1].as_deref(),
+            Some(crate::worker::EMPTY_ERROR_MESSAGE)
+        );
+        assert_eq!((failed, succeeded), (1, 2));
     }
 
     #[tokio::test]
