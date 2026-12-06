@@ -130,11 +130,11 @@ MapOptions::new()
 
 ## What `map` does and prints
 
-`map` prints the burst family's standard progress and cost lines to stdout:
+`map` prints the burst family's standard progress and cost lines to stdout (here for the quick start above):
 
 ```
 🚀 Starting burst cluster with 20 workers
-💰 Estimated cost: ~$1.97/hour
+💰 Estimated cost: ~$0.99/hour
 📊 Processing 1000 items with 20 workers
 📦 Created 20 chunks (avg 50 items per chunk)
 🚀 Submitting tasks...
@@ -142,7 +142,7 @@ MapOptions::new()
 ⏳ Progress: 20/20 tasks (48.2s elapsed)
 
 ✓ Completed in 48.2s
-💰 Actual cost: $0.03
+💰 Actual cost: $0.01
 ```
 
 - **Quota**: ferro reads your Fargate vCPU quota from Service Quotas (the Spot quota for Spot jobs). If it fits fewer workers than requested, ferro prints two `⚠` lines and uses that many. If it fits none, `map` returns `FerroError::Quota` before writing anything.
