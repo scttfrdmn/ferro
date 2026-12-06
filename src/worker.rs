@@ -93,9 +93,9 @@ async fn worker_main() -> Result<()> {
     put_text(&s3, &bucket, &status_key, "running").await?;
 
     // Download task
-    let task_data = get_bytes(&s3, &bucket, &task_key).await.map_err(|e| {
-        FerroError::Aws(format!("downloading task {task_key}: {e}"))
-    })?;
+    let task_data = get_bytes(&s3, &bucket, &task_key)
+        .await
+        .map_err(|e| FerroError::Aws(format!("downloading task {task_key}: {e}")))?;
 
     let payload = match deserialize_task(&task_data) {
         Ok(p) => p,
@@ -126,13 +126,12 @@ async fn worker_main() -> Result<()> {
     }
 
     // Upload result
-    let result_data = serialize_result(results, errors).map_err(|e| {
-        FerroError::Aws(format!("serializing result: {e}"))
-    })?;
+    let result_data = serialize_result(results, errors)
+        .map_err(|e| FerroError::Aws(format!("serializing result: {e}")))?;
 
-    put_bytes(&s3, &bucket, &result_key, result_data).await.map_err(|e| {
-        FerroError::Aws(format!("uploading result: {e}"))
-    })?;
+    put_bytes(&s3, &bucket, &result_key, result_data)
+        .await
+        .map_err(|e| FerroError::Aws(format!("uploading result: {e}")))?;
 
     let status = if any_failed { "partial" } else { "done" };
     put_text(&s3, &bucket, &status_key, status).await?;

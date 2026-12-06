@@ -34,8 +34,7 @@ where
     F: Fn(T) -> std::result::Result<U, String> + Send + Sync + 'static,
 {
     let wrapped: BoxedFn = Box::new(move |val: serde_json::Value| {
-        let item: T = serde_json::from_value(val)
-            .map_err(|e| format!("deserialize input: {e}"))?;
+        let item: T = serde_json::from_value(val).map_err(|e| format!("deserialize input: {e}"))?;
         let result = f(item)?;
         serde_json::to_value(result).map_err(|e| format!("serialize output: {e}"))
     });
@@ -54,12 +53,10 @@ pub fn call_registered(
     name: &str,
     item: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, String> {
-    let lock = registry()
-        .lock()
-        .expect("ferro registry mutex poisoned");
-    let f = lock
-        .get(name)
-        .ok_or_else(|| format!("function {name:?} not registered — call ferro::register() before map()"))?;
+    let lock = registry().lock().expect("ferro registry mutex poisoned");
+    let f = lock.get(name).ok_or_else(|| {
+        format!("function {name:?} not registered — call ferro::register() before map()")
+    })?;
     f(item)
 }
 
