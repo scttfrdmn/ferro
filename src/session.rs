@@ -137,16 +137,32 @@ impl RunOptions {
     /// Builds `RunOptions` from `MapOptions`, filling defaults from `Config`.
     pub fn from_map_options(opts: &crate::MapOptions, cfg: &Config) -> Self {
         RunOptions {
-            workers: if opts.workers > 0 { opts.workers } else { cfg.default_workers },
-            cpu: if opts.cpu > 0 { opts.cpu } else { cfg.default_cpu },
-            memory_gb: if opts.memory_gb > 0 { opts.memory_gb } else { cfg.default_memory_gb },
+            workers: if opts.workers > 0 {
+                opts.workers
+            } else {
+                cfg.default_workers
+            },
+            cpu: if opts.cpu > 0 {
+                opts.cpu
+            } else {
+                cfg.default_cpu
+            },
+            memory_gb: if opts.memory_gb > 0 {
+                opts.memory_gb
+            } else {
+                cfg.default_memory_gb
+            },
             backend: if opts.backend.is_empty() {
                 cfg.backend.clone()
             } else {
                 opts.backend.clone()
             },
             spot: opts.spot || cfg.spot,
-            max_cost: if opts.max_cost > 0.0 { opts.max_cost } else { cfg.max_cost_per_job },
+            max_cost: if opts.max_cost > 0.0 {
+                opts.max_cost
+            } else {
+                cfg.max_cost_per_job
+            },
             timeout_secs: opts.timeout_secs,
             region: if opts.region.is_empty() {
                 cfg.region.clone()
@@ -209,7 +225,11 @@ pub async fn run_session(
     // Chunk items
     let chunks = chunk_items(items_json, opts.workers);
     let n_chunks = chunks.len();
-    tracing::info!(chunks = n_chunks, workers_requested = opts.workers, "ferro chunked items");
+    tracing::info!(
+        chunks = n_chunks,
+        workers_requested = opts.workers,
+        "ferro chunked items"
+    );
 
     // Upload task files concurrently
     upload_tasks(&s3, &cfg.s3_bucket, &session_id, fn_name, chunks).await?;
@@ -242,7 +262,16 @@ pub async fn run_session(
     write_manifest(&s3, &cfg.s3_bucket, &manifest).await?;
 
     // Launch ECS tasks
-    launch_workers(&ecs_client, &ec2_client, cfg, &session_id, fn_name, n_chunks, opts).await?;
+    launch_workers(
+        &ecs_client,
+        &ec2_client,
+        cfg,
+        &session_id,
+        fn_name,
+        n_chunks,
+        opts,
+    )
+    .await?;
     tracing::info!("ferro workers launched");
 
     // Poll until all tasks reach terminal status
@@ -288,7 +317,11 @@ pub async fn run_session(
     }
 
     if failed > 0 && !opts.tolerant {
-        tracing::warn!(failed = failed, succeeded = succeeded, "ferro partial failure");
+        tracing::warn!(
+            failed = failed,
+            succeeded = succeeded,
+            "ferro partial failure"
+        );
         return Err(FerroError::Partial {
             results: all_results,
             errors: all_errors,
@@ -472,13 +505,19 @@ async fn launch_workers(
     while launched < task_count {
         let end = (launched + wave_size).min(task_count);
         for i in launched..end {
-            run_one_task(ecs, cfg, &TaskLaunchCtx {
-                task_def_arn: &task_def_arn,
-                fn_name,
-                index: i,
-                subnets: &subnets,
-                sg: &sg,
-            }, opts).await?;
+            run_one_task(
+                ecs,
+                cfg,
+                &TaskLaunchCtx {
+                    task_def_arn: &task_def_arn,
+                    fn_name,
+                    index: i,
+                    subnets: &subnets,
+                    sg: &sg,
+                },
+                opts,
+            )
+            .await?;
         }
         launched = end;
     }
@@ -779,13 +818,7 @@ async fn cleanup_task_files(s3: &S3Client, bucket: &str, session_id: &str, task_
             s3_result_key(session_id, &tid),
             s3_status_key(session_id, &tid),
         ] {
-            if let Err(e) = s3
-                .delete_object()
-                .bucket(bucket)
-                .key(&key)
-                .send()
-                .await
-            {
+            if let Err(e) = s3.delete_object().bucket(bucket).key(&key).send().await {
                 tracing::warn!(key = %key, error = %e, "cleanup: delete failed");
             }
         }
