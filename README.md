@@ -1,5 +1,7 @@
 # ferro
 
+[![Docs](https://img.shields.io/badge/docs-burst--core.dev-blue)](https://burst-core.dev/ferro/)
+
 Cloud bursting for Rust — distributed parallel map via AWS ECS/Fargate.
 
 Part of the [burst family](https://github.com/scttfrdmn/burst-core): the same pattern across Go (`aji`), Python (`adder`), TypeScript (`stet`), Julia (`Fatou.jl`), and now Rust (`ferro`).
