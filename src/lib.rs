@@ -3,13 +3,14 @@
 //! Cloud bursting for Rust — distributed parallel map via AWS ECS/Fargate.
 //!
 //! The same binary you build IS the worker: register functions with
-//! [`register`], add the worker check at the top of `main`, then call
-//! [`map`] to distribute work across AWS Fargate.
+//! [`register`], add the worker check at the top of `main`, push the binary's
+//! worker image with [`setup`], then call [`map`] to distribute work across
+//! AWS Fargate.
 //!
 //! ## Quick start
 //!
 //! ```rust,no_run
-//! use ferro::{MapOptions, register, is_worker, run_worker, map};
+//! use ferro::{MapOptions, SetupOptions, register, is_worker, run_worker, map};
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Debug, Serialize, Deserialize)]
@@ -31,6 +32,9 @@
 //!         std::process::exit(run_worker().await);
 //!     }
 //!
+//!     // Build and push this binary's worker image (a no-op once it is in ECR)
+//!     ferro::setup(SetupOptions::new()).await.unwrap();
+//!
 //!     let items: Vec<Item> = (0..100).map(|i| Item { value: i as f64 }).collect();
 //!     let results: Vec<Output> = map(
 //!         "process",
@@ -45,14 +49,19 @@
 //! ```
 
 pub mod config;
+mod ecs;
 pub mod errors;
+pub mod image;
 pub mod registry;
 pub mod serialize;
 pub mod session;
+mod store;
+mod watch;
 pub mod worker;
 
 pub use config::{load_config, Config};
 pub use errors::{FerroError, Result};
+pub use image::{setup, SetupOptions};
 pub use registry::register;
 pub use worker::{is_worker, run_worker};
 
@@ -83,10 +92,12 @@ pub struct MapOptions {
     pub(crate) timeout_secs: u64,
     /// Override AWS region from config.
     pub(crate) region: String,
-    /// Full ECR image URI for the worker container.
-    /// If empty, defaults to `{ecr_base_uri}/ferro-workers:{env_hash}`.
+    /// Full ECR image URI for the worker container. If empty, the image
+    /// [`setup`] pushed for the running binary:
+    /// `{ecr_base_uri}/burst-workers-rust:{env_hash}-{arch}`.
     pub(crate) image_uri: String,
-    /// CPU architecture: `"arm64"` for Graviton/Apple Silicon, `"x86_64"` (default) for Intel/AMD.
+    /// CPU architecture of the workers: `"x86_64"` (default, also `"amd64"`)
+    /// or `"arm64"` (Graviton, also `"aarch64"`).
     pub(crate) arch: String,
     /// If true, use tolerant-map behavior: return `None` for failed items instead of
     /// returning `Err(FerroError::Partial)`.
@@ -175,8 +186,12 @@ impl MapOptions {
 
     /// Sets the full ECR image URI for the worker container.
     ///
-    /// Use this when you manage your own image build pipeline. If not set,
-    /// ferro will use the image URI derived from `ecr_base_uri` in config.
+    /// Use this when you manage your own image build pipeline; the image must
+    /// run your binary with `--ferro-worker` (or rely on `BURST_WORKER=1`,
+    /// which the task definition sets). If not set, `map` uses the image
+    /// [`setup`] pushed for the running binary,
+    /// `{ecr_base_uri}/burst-workers-rust:{env_hash}-{arch}`, and returns
+    /// [`FerroError::Setup`] if ECR does not have it.
     #[must_use]
     pub fn image_uri(mut self, uri: impl Into<String>) -> Self {
         self.image_uri = uri.into();
@@ -185,8 +200,10 @@ impl MapOptions {
 
     /// Sets the CPU architecture for the worker container.
     ///
-    /// Use `"arm64"` for Graviton (cheaper, more efficient) or `"x86_64"` (default)
-    /// for Intel/AMD. Must match the architecture of the container image.
+    /// Use `"arm64"` (or `"aarch64"`) for Graviton (cheaper, more efficient)
+    /// or `"x86_64"` (default, or `"amd64"`) for Intel/AMD. Must match the
+    /// architecture of the container image: pass the same value to
+    /// [`SetupOptions::arch`].
     #[must_use]
     pub fn arch(mut self, arch: impl Into<String>) -> Self {
         self.arch = arch.into();
@@ -240,7 +257,9 @@ where
         .enumerate()
         .map(|(i, v)| {
             let val = v.ok_or_else(|| {
-                FerroError::Aws(format!("result[{i}] is null but no partial error was raised"))
+                FerroError::Aws(format!(
+                    "result[{i}] is null but no partial error was raised"
+                ))
             })?;
             serde_json::from_value::<U>(val).map_err(FerroError::from)
         })
@@ -330,8 +349,7 @@ impl Pool {
             .map(|item| serde_json::to_value(item).map_err(FerroError::from))
             .collect::<Result<Vec<_>>>()?;
 
-        let raw_results =
-            session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
+        let raw_results = session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
 
         raw_results
             .into_iter()
@@ -364,8 +382,7 @@ impl Pool {
             .map(|item| serde_json::to_value(item).map_err(FerroError::from))
             .collect::<Result<Vec<_>>>()?;
 
-        let raw_results =
-            session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
+        let raw_results = session::run_session(&self.cfg, items_json, fn_name, &run_opts).await?;
 
         raw_results
             .into_iter()

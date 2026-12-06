@@ -10,11 +10,14 @@ use aws_sdk_ecs::types::{
 use aws_sdk_s3::Client as S3Client;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tokio::time::sleep;
 
 use crate::config::Config;
+use crate::ecs::{session_task_family, EcsCluster};
 use crate::errors::{FerroError, Result};
-use crate::serialize::{deserialize_result, serialize_task};
+use crate::image::{normalize_arch, verify_worker_image, EcrRegistry, WorkerImage};
+use crate::serialize::{deserialize_result, deserialize_task, serialize_task, ResultPayload};
+use crate::store::{ObjectStore, S3Store};
+use crate::watch::TaskWatcher;
 
 /// Library version embedded in manifests.
 pub const LIBRARY_VERSION: &str = "0.1.0";
@@ -107,6 +110,10 @@ pub fn s3_result_key(session_id: &str, tid: &str) -> String {
 pub fn s3_status_key(session_id: &str, tid: &str) -> String {
     format!("sessions/{session_id}/tasks/{tid}.status")
 }
+/// Key of a task's error text, written only when the task failed as a whole.
+pub fn s3_error_key(session_id: &str, tid: &str) -> String {
+    format!("sessions/{session_id}/tasks/{tid}.error")
+}
 pub fn s3_manifest_key(session_id: &str) -> String {
     format!("sessions/{session_id}/manifest.json")
 }
@@ -126,7 +133,8 @@ pub struct RunOptions {
     pub region: String,
     /// Full ECR image URI for the worker container.
     pub image_uri: String,
-    /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for Intel/AMD.
+    /// CPU architecture: `"arm64"` for Graviton, `"x86_64"` (default) for
+    /// Intel/AMD; `"amd64"` and `"aarch64"` are accepted too.
     pub arch: String,
     /// If true, return `Ok` with `None` entries for failed items instead of
     /// returning `Err(FerroError::Partial)`.
@@ -137,16 +145,32 @@ impl RunOptions {
     /// Builds `RunOptions` from `MapOptions`, filling defaults from `Config`.
     pub fn from_map_options(opts: &crate::MapOptions, cfg: &Config) -> Self {
         RunOptions {
-            workers: if opts.workers > 0 { opts.workers } else { cfg.default_workers },
-            cpu: if opts.cpu > 0 { opts.cpu } else { cfg.default_cpu },
-            memory_gb: if opts.memory_gb > 0 { opts.memory_gb } else { cfg.default_memory_gb },
+            workers: if opts.workers > 0 {
+                opts.workers
+            } else {
+                cfg.default_workers
+            },
+            cpu: if opts.cpu > 0 {
+                opts.cpu
+            } else {
+                cfg.default_cpu
+            },
+            memory_gb: if opts.memory_gb > 0 {
+                opts.memory_gb
+            } else {
+                cfg.default_memory_gb
+            },
             backend: if opts.backend.is_empty() {
                 cfg.backend.clone()
             } else {
                 opts.backend.clone()
             },
             spot: opts.spot || cfg.spot,
-            max_cost: if opts.max_cost > 0.0 { opts.max_cost } else { cfg.max_cost_per_job },
+            max_cost: if opts.max_cost > 0.0 {
+                opts.max_cost
+            } else {
+                cfg.max_cost_per_job
+            },
             timeout_secs: opts.timeout_secs,
             region: if opts.region.is_empty() {
                 cfg.region.clone()
@@ -171,9 +195,12 @@ impl RunOptions {
 /// 2. Chunk items → serialize → upload to S3
 /// 3. Write manifest
 /// 4. Launch ECS Fargate tasks (one per chunk)
-/// 5. Poll S3 status files every 2 s until all tasks reach a terminal state
-/// 6. Download + flatten results
-/// 7. Fire-and-forget cleanup of `.task`, `.result`, `.status` files
+/// 5. Poll S3 status files every 2 s until all tasks reach a terminal state,
+///    and every 15 s ask ECS whether unfinished tasks' workers are alive; a
+///    task whose worker stopped without a final status is marked `failed`
+/// 6. Download + flatten results; a task that failed as a whole contributes
+///    one error per item of its chunk
+/// 7. Fire-and-forget cleanup of `.task`, `.result`, `.status`, `.error` files
 pub async fn run_session(
     cfg: &Config,
     items_json: Vec<serde_json::Value>,
@@ -206,10 +233,29 @@ pub async fn run_session(
     let ecs_client = aws_sdk_ecs::Client::new(&aws_cfg);
     let ec2_client = aws_sdk_ec2::Client::new(&aws_cfg);
 
+    // Resolve the worker image and check it is in ECR before writing anything.
+    let mut opts = opts.clone();
+    opts.arch = normalize_arch(&opts.arch)?.to_string();
+    let env_hash = if opts.image_uri.is_empty() {
+        let img = WorkerImage::current(&opts.arch)?;
+        verify_worker_image(&EcrRegistry::new(&aws_cfg, &cfg.ecr_base_uri), &img).await?;
+        opts.image_uri = img.uri(&cfg.ecr_base_uri);
+        img.env_hash
+    } else {
+        // A caller-built image: the running binary's hash does not describe it.
+        String::new()
+    };
+    let opts = &opts;
+
     // Chunk items
     let chunks = chunk_items(items_json, opts.workers);
     let n_chunks = chunks.len();
-    tracing::info!(chunks = n_chunks, workers_requested = opts.workers, "ferro chunked items");
+    let chunk_sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    tracing::info!(
+        chunks = n_chunks,
+        workers_requested = opts.workers,
+        "ferro chunked items"
+    );
 
     // Upload task files concurrently
     upload_tasks(&s3, &cfg.s3_bucket, &session_id, fn_name, chunks).await?;
@@ -236,26 +282,43 @@ pub async fn run_session(
         backend: opts.backend.clone(),
         spot: opts.spot,
         region: opts.region.clone(),
-        env_hash: String::new(),
+        env_hash,
         library_version: LIBRARY_VERSION.to_string(),
     };
     write_manifest(&s3, &cfg.s3_bucket, &manifest).await?;
 
     // Launch ECS tasks
-    launch_workers(&ecs_client, &ec2_client, cfg, &session_id, fn_name, n_chunks, opts).await?;
+    launch_workers(
+        &ecs_client,
+        &ec2_client,
+        cfg,
+        &session_id,
+        fn_name,
+        n_chunks,
+        opts,
+    )
+    .await?;
     tracing::info!("ferro workers launched");
 
-    // Poll until all tasks reach terminal status
+    // Poll until all tasks reach terminal status; workers whose ECS task
+    // stopped without one are marked failed.
     let deadline = if opts.timeout_secs > 0 {
         Some(Instant::now() + Duration::from_secs(opts.timeout_secs))
     } else {
         None
     };
-    poll_results(&s3, &cfg.s3_bucket, &session_id, n_chunks, deadline).await?;
+    let store = S3Store::new(s3.clone(), &cfg.s3_bucket);
+    let cluster = EcsCluster {
+        client: ecs_client.clone(),
+        cluster: cfg.ecs_cluster.clone(),
+    };
+    TaskWatcher::new(&store, Some(&cluster), &session_id, n_chunks)
+        .wait(0, n_chunks, deadline)
+        .await?;
     tracing::info!("ferro all tasks terminal");
 
     // Download results in order
-    let payloads = download_results(&s3, &cfg.s3_bucket, &session_id, n_chunks).await?;
+    let payloads = download_payloads(&store, &session_id, n_chunks, Some(&chunk_sizes)).await?;
 
     // Fire-and-forget cleanup (manifest is kept)
     {
@@ -267,7 +330,15 @@ pub async fn run_session(
         });
     }
 
-    // Flatten and check for partial failures
+    flatten_payloads(payloads, opts.tolerant)
+}
+
+/// Flattens the chunks' result payloads into input order. Returns
+/// [`FerroError::Partial`] if any item failed, unless `tolerant`.
+pub(crate) fn flatten_payloads(
+    payloads: Vec<ResultPayload>,
+    tolerant: bool,
+) -> Result<Vec<Option<serde_json::Value>>> {
     let mut all_results: Vec<Option<serde_json::Value>> = Vec::new();
     let mut all_errors: Vec<Option<String>> = Vec::new();
     let mut failed = 0usize;
@@ -287,8 +358,12 @@ pub async fn run_session(
         }
     }
 
-    if failed > 0 && !opts.tolerant {
-        tracing::warn!(failed = failed, succeeded = succeeded, "ferro partial failure");
+    if failed > 0 && !tolerant {
+        tracing::warn!(
+            failed = failed,
+            succeeded = succeeded,
+            "ferro partial failure"
+        );
         return Err(FerroError::Partial {
             results: all_results,
             errors: all_errors,
@@ -388,7 +463,7 @@ async fn launch_workers(
     task_count: usize,
     opts: &RunOptions,
 ) -> Result<()> {
-    let family = format!("burst-{session_id}");
+    let family = session_task_family(session_id);
     let cpu_str = format!("{}", opts.cpu * 1024);
     let memory_str = format!("{}", opts.memory_gb * 1024);
 
@@ -472,13 +547,20 @@ async fn launch_workers(
     while launched < task_count {
         let end = (launched + wave_size).min(task_count);
         for i in launched..end {
-            run_one_task(ecs, cfg, &TaskLaunchCtx {
-                task_def_arn: &task_def_arn,
-                fn_name,
-                index: i,
-                subnets: &subnets,
-                sg: &sg,
-            }, opts).await?;
+            run_one_task(
+                ecs,
+                cfg,
+                &TaskLaunchCtx {
+                    session_id,
+                    task_def_arn: &task_def_arn,
+                    fn_name,
+                    index: i,
+                    subnets: &subnets,
+                    sg: &sg,
+                },
+                opts,
+            )
+            .await?;
         }
         launched = end;
     }
@@ -497,6 +579,7 @@ fn compute_wave_size(quota_vcpu: f64, cpu_per_task: u32, task_count: usize) -> u
 }
 
 struct TaskLaunchCtx<'a> {
+    session_id: &'a str,
     task_def_arn: &'a str,
     fn_name: &'a str,
     index: usize,
@@ -554,7 +637,9 @@ async fn run_one_task(
         .cluster(&cfg.ecs_cluster)
         .task_definition(task_def_arn)
         .network_configuration(net_cfg)
-        .overrides(task_override);
+        .overrides(task_override)
+        // startedBy identifies the session in the ECS console and CLI.
+        .started_by(ctx.session_id);
 
     if opts.spot {
         req = req.capacity_provider_strategy(
@@ -666,6 +751,13 @@ async fn get_default_security_group(ec2: &aws_sdk_ec2::Client) -> Result<String>
 
 // ---------- Polling ----------
 
+/// Polls the task status objects every 2 seconds until tasks `0..task_count`
+/// all have a terminal status (`done`, `partial` or `failed`), or returns
+/// [`FerroError::Timeout`] once `deadline` passes.
+///
+/// This reads S3 only. `map` additionally asks ECS whether the workers are
+/// alive, so a worker that dies without writing a final status fails its
+/// chunk instead of being waited on until the deadline.
 pub async fn poll_results(
     s3: &S3Client,
     bucket: &str,
@@ -673,89 +765,55 @@ pub async fn poll_results(
     task_count: usize,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    loop {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return Err(FerroError::Timeout {
-                    session_id: session_id.to_string(),
-                });
-            }
-        }
-
-        let (done, _failed) = count_task_statuses(s3, bucket, session_id, task_count).await;
-        tracing::debug!(done = done, total = task_count, "ferro polling status");
-
-        if done >= task_count {
-            return Ok(());
-        }
-
-        sleep(Duration::from_secs(2)).await;
-    }
-}
-
-async fn count_task_statuses(
-    s3: &S3Client,
-    bucket: &str,
-    session_id: &str,
-    task_count: usize,
-) -> (usize, usize) {
-    let mut done = 0usize;
-    let mut failed = 0usize;
-
-    for i in 0..task_count {
-        let tid = task_id(i);
-        let key = s3_status_key(session_id, &tid);
-        if let Ok(out) = s3.get_object().bucket(bucket).key(&key).send().await {
-            if let Ok(bytes) = out.body.collect().await {
-                match bytes.into_bytes().as_ref() {
-                    b"done" => done += 1,
-                    b"failed" | b"partial" => {
-                        done += 1;
-                        failed += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    (done, failed)
+    let store = S3Store::new(s3.clone(), bucket);
+    TaskWatcher::<_, EcsCluster>::new(&store, None, session_id, task_count)
+        .wait(0, task_count, deadline)
+        .await
 }
 
 // ---------- Result download ----------
 
+/// Downloads the result payloads of tasks `0..task_count`, in task order.
+///
+/// A task whose status is `failed` and that has no `.result` (its worker
+/// failed before or after running the items, or died) gets a payload with one
+/// error per item of its chunk, each carrying the task's `.error` text
+/// (`"task failed"` if there is none). The item count is read from the
+/// task's `.task` object.
 pub async fn download_results(
     s3: &S3Client,
     bucket: &str,
     session_id: &str,
     task_count: usize,
-) -> Result<Vec<crate::serialize::ResultPayload>> {
+) -> Result<Vec<ResultPayload>> {
+    let store = S3Store::new(s3.clone(), bucket);
+    download_payloads(&store, session_id, task_count, None).await
+}
+
+/// Like [`download_results`], with each chunk's item count given by
+/// `chunk_sizes` when the caller knows it.
+pub(crate) async fn download_payloads<S: ObjectStore>(
+    store: &S,
+    session_id: &str,
+    task_count: usize,
+    chunk_sizes: Option<&[usize]>,
+) -> Result<Vec<ResultPayload>> {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(20));
     let mut handles = Vec::with_capacity(task_count);
 
     for i in 0..task_count {
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
-        let s3 = s3.clone();
-        let bucket = bucket.to_string();
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| FerroError::Aws(format!("result download semaphore: {e}")))?;
+        let store = store.clone();
         let session_id = session_id.to_string();
+        let chunk_size = chunk_sizes.and_then(|sizes| sizes.get(i).copied());
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let tid = task_id(i);
-            let key = s3_result_key(&session_id, &tid);
-            let out = s3
-                .get_object()
-                .bucket(&bucket)
-                .key(&key)
-                .send()
-                .await
-                .map_err(|e| FerroError::Aws(format!("downloading result {key}: {e}")))?;
-            let bytes = out
-                .body
-                .collect()
-                .await
-                .map_err(|e| FerroError::Aws(format!("reading result body {key}: {e}")))?
-                .into_bytes();
-            deserialize_result(&bytes)
+            download_payload(&store, &session_id, i, chunk_size).await
         }));
     }
 
@@ -769,6 +827,65 @@ pub async fn download_results(
     Ok(payloads)
 }
 
+/// Returns task `idx`'s result payload; see [`download_results`].
+async fn download_payload<S: ObjectStore>(
+    store: &S,
+    session_id: &str,
+    idx: usize,
+    chunk_size: Option<usize>,
+) -> Result<ResultPayload> {
+    let tid = task_id(idx);
+    let result_key = s3_result_key(session_id, &tid);
+    if let Some(data) = store.get(&result_key).await? {
+        return deserialize_result(&data);
+    }
+
+    // No .result: only a task that failed as a whole may lack one.
+    let status = store
+        .get(&s3_status_key(session_id, &tid))
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_default();
+    if status != "failed" {
+        return Err(FerroError::Aws(format!(
+            "result {result_key} is missing (task status {status:?})"
+        )));
+    }
+
+    let msg = store
+        .get(&s3_error_key(session_id, &tid))
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "task failed".to_string());
+
+    let n = match chunk_size {
+        Some(n) => n,
+        None => count_task_items(store, session_id, &tid).await?,
+    };
+    Ok(failed_task_payload(n, &msg))
+}
+
+/// Returns the number of items in a task's `.task` object.
+async fn count_task_items<S: ObjectStore>(store: &S, session_id: &str, tid: &str) -> Result<usize> {
+    let key = s3_task_key(session_id, tid);
+    let data = store.get(&key).await?.ok_or_else(|| {
+        FerroError::Aws(format!(
+            "task {key} is missing, so its failed items cannot be counted"
+        ))
+    })?;
+    Ok(deserialize_task(&data)?.items.len())
+}
+
+/// The result of a task that failed as a whole: `n` items, each with no
+/// result and the error `msg`.
+pub(crate) fn failed_task_payload(n: usize, msg: &str) -> ResultPayload {
+    ResultPayload {
+        results: vec![None; n],
+        errors: vec![Some(msg.to_string()); n],
+    }
+}
+
 // ---------- Cleanup ----------
 
 async fn cleanup_task_files(s3: &S3Client, bucket: &str, session_id: &str, task_count: usize) {
@@ -778,14 +895,9 @@ async fn cleanup_task_files(s3: &S3Client, bucket: &str, session_id: &str, task_
             s3_task_key(session_id, &tid),
             s3_result_key(session_id, &tid),
             s3_status_key(session_id, &tid),
+            s3_error_key(session_id, &tid),
         ] {
-            if let Err(e) = s3
-                .delete_object()
-                .bucket(bucket)
-                .key(&key)
-                .send()
-                .await
-            {
+            if let Err(e) = s3.delete_object().bucket(bucket).key(&key).send().await {
                 tracing::warn!(key = %key, error = %e, "cleanup: delete failed");
             }
         }
@@ -800,4 +912,160 @@ fn estimate_cost_per_hour(cpu: u32, memory_gb: u32, workers: usize) -> f64 {
     // $0.04048/vCPU/hr + $0.004445/GB/hr (approximate)
     let per_worker = (cpu as f64) * 0.04048 + (memory_gb as f64) * 0.004445;
     per_worker * (workers as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ecs::fake::FakeCluster;
+    use crate::ecs::{ContainerState, EcsTask};
+    use crate::serialize::serialize_result;
+    use crate::store::mem::MemStore;
+    use crate::worker::run_task;
+
+    const SID: &str = "rs-20260101-00000000";
+
+    fn put_task(store: &MemStore, i: usize, fn_name: &str, items: &[i64]) {
+        let items = items.iter().map(|x| serde_json::json!(x)).collect();
+        store.insert(
+            &s3_task_key(SID, &task_id(i)),
+            serialize_task(fn_name, i, items).unwrap(),
+        );
+    }
+
+    fn fast_watcher<'a>(
+        store: &'a MemStore,
+        cluster: Option<&'a FakeCluster>,
+        n: usize,
+    ) -> TaskWatcher<'a, MemStore, FakeCluster> {
+        let mut w = TaskWatcher::new(store, cluster, SID, n);
+        w.poll_every = Duration::from_millis(5);
+        w.liveness_every = Duration::ZERO;
+        w
+    }
+
+    fn partial(
+        r: Result<Vec<Option<serde_json::Value>>>,
+    ) -> (
+        Vec<Option<serde_json::Value>>,
+        Vec<Option<String>>,
+        usize,
+        usize,
+    ) {
+        match r {
+            Err(FerroError::Partial {
+                results,
+                errors,
+                failed,
+                succeeded,
+            }) => (results, errors, failed, succeeded),
+            other => panic!("expected Partial, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_task_fails_its_chunk_and_keeps_the_rest() {
+        crate::registry::register("session_test_double", |x: i64| Ok::<i64, String>(x * 2));
+        let store = MemStore::new();
+        put_task(&store, 0, "session_test_double", &[1, 2]);
+        store.insert(&s3_task_key(SID, &task_id(1)), "{not a task");
+        put_task(&store, 2, "session_test_double", &[5, 6, 7]);
+        for i in 0..3 {
+            let _ = run_task(&store, SID, &task_id(i), "session_test_double").await;
+        }
+
+        fast_watcher(&store, None, 3)
+            .wait(0, 3, None)
+            .await
+            .unwrap();
+        let payloads = download_payloads(&store, SID, 3, Some(&[2, 2, 3]))
+            .await
+            .unwrap();
+        let (results, errors, failed, succeeded) = partial(flatten_payloads(payloads, false));
+
+        let j = |x: i64| Some(serde_json::json!(x));
+        assert_eq!(results, vec![j(2), j(4), None, None, j(10), j(12), j(14)]);
+        assert_eq!((failed, succeeded), (2, 5));
+        assert!(errors[0].is_none() && errors[4].is_none());
+        let msg = errors[2].as_deref().unwrap();
+        assert!(msg.starts_with("deserializing task:"), "{msg}");
+        assert_eq!(errors[2], errors[3]);
+    }
+
+    #[tokio::test]
+    async fn failed_task_without_error_object_says_task_failed() {
+        let store = MemStore::new();
+        store.insert(&s3_status_key(SID, &task_id(0)), "failed");
+        put_task(&store, 0, "unused", &[1, 2, 3]);
+        // No chunk sizes: the item count comes from the .task object.
+        let payloads = download_payloads(&store, SID, 1, None).await.unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].results, vec![None, None, None]);
+        assert_eq!(payloads[0].errors, vec![Some("task failed".to_string()); 3]);
+    }
+
+    #[tokio::test]
+    async fn missing_result_of_a_done_task_is_an_error() {
+        let store = MemStore::new();
+        store.insert(&s3_status_key(SID, &task_id(0)), "done");
+        let err = download_payloads(&store, SID, 1, Some(&[1]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is missing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dead_worker_fails_its_chunk_instead_of_hanging() {
+        // Task 0 finished; task 1's worker was OOM-killed after writing "running".
+        let store = MemStore::new();
+        store.insert(&s3_status_key(SID, &task_id(0)), "done");
+        store.insert(
+            &s3_result_key(SID, &task_id(0)),
+            serialize_result(vec![Some(serde_json::json!("a"))], vec![None]).unwrap(),
+        );
+        store.insert(&s3_status_key(SID, &task_id(1)), "running");
+        let cluster = FakeCluster::new();
+        cluster.set_tasks(vec![EcsTask {
+            burst_task_id: task_id(1),
+            last_status: "STOPPED".into(),
+            containers: vec![ContainerState {
+                exit_code: Some(137),
+                reason: "OutOfMemoryError: Container killed due to memory usage".into(),
+            }],
+            ..Default::default()
+        }]);
+
+        // No deadline: this returned only because the dead worker was detected.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fast_watcher(&store, Some(&cluster), 2).wait(0, 2, None),
+        )
+        .await
+        .expect("waiting should end once ECS reports the worker stopped")
+        .unwrap();
+
+        let payloads = download_payloads(&store, SID, 2, Some(&[1, 2]))
+            .await
+            .unwrap();
+        let (results, errors, failed, succeeded) = partial(flatten_payloads(payloads, false));
+        assert_eq!(results, vec![Some(serde_json::json!("a")), None, None]);
+        assert_eq!((failed, succeeded), (2, 1));
+        let want =
+            "ECS task stopped: OutOfMemoryError: Container killed due to memory usage (exit 137)";
+        assert_eq!(errors[1].as_deref(), Some(want));
+        assert_eq!(errors[2].as_deref(), Some(want));
+    }
+
+    #[tokio::test]
+    async fn tolerant_flatten_returns_none_for_a_failed_chunk() {
+        let payloads = vec![
+            failed_task_payload(2, "task failed"),
+            ResultPayload {
+                results: vec![Some(serde_json::json!(1))],
+                errors: vec![None],
+            },
+        ];
+        let out = flatten_payloads(payloads, true).unwrap();
+        assert_eq!(out, vec![None, None, Some(serde_json::json!(1))]);
+    }
 }

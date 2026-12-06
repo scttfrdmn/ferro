@@ -4,7 +4,7 @@ Cloud bursting for Rust — distributed parallel map via AWS ECS/Fargate.
 
 Part of the [burst family](https://github.com/scttfrdmn/burst-core): the same pattern across Go (`aji`), Python (`adder`), TypeScript (`stet`), Julia (`Fatou.jl`), and now Rust (`ferro`).
 
-**Your binary IS the worker.** Register functions, check for worker mode at startup, then call `ferro::map` to distribute work across Fargate.
+**Your binary IS the worker.** Register functions, check for worker mode at startup, push the binary's worker image with `ferro::setup`, then call `ferro::map` to distribute work across Fargate.
 
 ## Install
 
@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 ## Quick start
 
 ```rust
-use ferro::{map, register, is_worker, run_worker, MapOptions};
+use ferro::{map, register, is_worker, run_worker, MapOptions, SetupOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,7 +41,10 @@ async fn main() {
         std::process::exit(run_worker().await);
     }
 
-    // 3. Normal application code — call map() to burst
+    // 3. Build and push this binary's worker image (a no-op once it is in ECR)
+    ferro::setup(SetupOptions::new()).await.unwrap();
+
+    // 4. Normal application code — call map() to burst
     let items: Vec<Item> = (0..1000).map(|i| Item { value: i as f64 }).collect();
 
     let results: Vec<Output> = map(
@@ -59,6 +62,29 @@ async fn main() {
     println!("Processed {} items", results.len());
 }
 ```
+
+## Worker image
+
+Your binary is the worker. `ferro::setup()` packages it into a container image and pushes it to ECR. Call it from the same binary that calls `map`, before the first `map`. When the image is already in ECR, it only does one lookup.
+
+```rust
+// After the is_worker() check, before map():
+ferro::setup(ferro::SetupOptions::new()).await?;
+```
+
+The image is `{ecr_base_uri}/burst-workers-rust:{env_hash}-{arch}`:
+
+- `env_hash` identifies the running binary: the SHA-256 of its path, modification time and size, as aji computes it. Rebuilding the binary changes it, so the next `setup()` builds a new image. It is written to the session manifest.
+- `arch` is `amd64` (default) or `arm64`. Pass the same value to `SetupOptions::arch` and `MapOptions::arch`.
+- The image is `gcr.io/distroless/static:nonroot` with the binary at `/worker` and the entrypoint `["/worker", "--ferro-worker"]`.
+
+`setup()` needs Docker (or Podman) and a statically linked Linux build of your program. It uses, in order:
+
+1. `SetupOptions::binary_path(path)`: a build you made, e.g. with `cross build --release --target x86_64-unknown-linux-musl`;
+2. the running binary, if it already is a static Linux build for the architecture;
+3. `cargo build --release --target x86_64-unknown-linux-musl` (or `aarch64-...` for arm64) for the running binary's `--bin` or `--example`, using `cargo zigbuild` when [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) is installed. The crate is the first directory above the binary with a `Cargo.toml`, or `SetupOptions::manifest_dir`. Cross-compiling needs the target installed (`rustup target add x86_64-unknown-linux-musl`) and a linker for it. On macOS, cargo-zigbuild is the simplest way to get one.
+
+`map` looks the image up before writing anything. If it is missing, `map` returns `FerroError::Setup` with step `verify ECR image`. To use an image you build yourself, pass `MapOptions::image_uri`. It must run your binary with `--ferro-worker` or `BURST_WORKER=1`.
 
 ## Config
 
@@ -94,7 +120,8 @@ MapOptions::new()
     .max_cost(5.0)     // abort if estimated cost > $5/hr
     .timeout(600)      // seconds before FerroError::Timeout
     .region("us-east-1")
-    .image_uri("123.dkr.ecr.us-west-2.amazonaws.com/my-image:latest")
+    .arch("arm64")     // Graviton workers; default "x86_64"
+    .image_uri("123.dkr.ecr.us-west-2.amazonaws.com/my-image:latest") // instead of ferro::setup()'s image
 ```
 
 ## Reusing config with Pool
