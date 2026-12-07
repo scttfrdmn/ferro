@@ -1,0 +1,36 @@
+site_name: ferro
+site_description: Cloud bursting for Rust, a distributed parallel map across ECS Fargate workers on AWS via burst-core
+site_url: https://burst-core.dev/ferro/
+repo_url: https://github.com/scttfrdmn/ferro
+repo_name: scttfrdmn/ferro
+
+theme:
+  name: material
+  font:
+    text: Atkinson Hyperlegible
+    code: Atkinson Hyperlegible Mono
+  palette:
+    scheme: default
+    primary: indigo
+  features:
+    - content.code.copy
+    - navigation.sections
+
+nav:
+  - Home: index.md
+  - Installation: installation.md
+  - Quickstart: quickstart.md
+  - API reference: api.md
+  - Architecture: architecture.md
+
+markdown_extensions:
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - admonition
+  - tables
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
